@@ -1,135 +1,123 @@
-// MemCask -- TCP echo server.
-//
-// This is the one piece of MemCask that is real and working today. It is a
-// deliberately trivial, single-threaded, blocking server: it accepts one
-// connection at a time and echoes back whatever bytes it receives.
-//
-// It exists to prove out the socket lifecycle (socket/bind/listen/accept/
-// read/write/close) that the eventual epoll-driven, multithreaded server will
-// be built on top of. Everything interesting -- the event loop, sharded
-// storage, eviction, replication -- is still ahead. See README.md.
+// MemCask server entry point.
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include <cerrno>
 #include <csignal>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
+#include <thread>
+
+#include "poller.h"
+#include "server.h"
+#include "store.h"
 
 namespace {
 
-constexpr int kDefaultPort = 7379;
-constexpr int kBacklog = 16;
-constexpr size_t kBufferSize = 4096;
+volatile std::sig_atomic_t g_stop = 0;
 
-// Echo bytes back to the peer until it hangs up or errors out.
-void HandleConnection(int client_fd) {
-  char buffer[kBufferSize];
+void OnSignal(int) { g_stop = 1; }
 
-  for (;;) {
-    ssize_t n = ::recv(client_fd, buffer, sizeof(buffer), 0);
-    if (n == 0) {
-      std::fprintf(stderr, "[memcask] peer closed connection\n");
-      return;
-    }
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      std::perror("[memcask] recv");
-      return;
-    }
+void Usage(const char* argv0) {
+  std::fprintf(stderr,
+               "usage: %s [--port N] [--threads N] [--backlog N]\n"
+               "\n"
+               "  --port N      TCP port to listen on (default 7379, 0 = pick "
+               "a free one)\n"
+               "  --threads N   event loop threads (default: hardware "
+               "concurrency)\n"
+               "  --backlog N   listen backlog (default 1024)\n",
+               argv0);
+}
 
-    // recv() gave us n bytes; send() may accept fewer, so loop until drained.
-    ssize_t written = 0;
-    while (written < n) {
-      ssize_t m = ::send(client_fd, buffer + written, n - written, 0);
-      if (m < 0) {
-        if (errno == EINTR) continue;
-        std::perror("[memcask] send");
-        return;
-      }
-      written += m;
-    }
-  }
+bool ParseUInt(const char* s, long* out) {
+  char* end = nullptr;
+  long v = std::strtol(s, &end, 10);
+  if (end == s || *end != '\0' || v < 0) return false;
+  *out = v;
+  return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  // A peer that disappears mid-write would otherwise kill the process.
+  // A peer that vanishes mid-write would otherwise kill the process; the
+  // event loops check send() errors instead.
   std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGINT, OnSignal);
+  std::signal(SIGTERM, OnSignal);
 
-  int port = kDefaultPort;
-  if (argc > 1) {
-    port = std::atoi(argv[1]);
-    if (port <= 0 || port > 65535) {
-      std::fprintf(stderr, "usage: %s [port]\n", argv[0]);
+  memcask::ServerOptions opts;
+  unsigned hw = std::thread::hardware_concurrency();
+  opts.threads = hw > 0 ? static_cast<int>(hw) : 4;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    auto need_value = [&](long* dst) {
+      if (i + 1 >= argc || !ParseUInt(argv[i + 1], dst)) {
+        std::fprintf(stderr, "[memcask] %s needs a non-negative number\n",
+                     arg.c_str());
+        std::exit(1);
+      }
+      ++i;
+    };
+    long v = 0;
+    if (arg == "--port") {
+      need_value(&v);
+      if (v > 65535) { std::fprintf(stderr, "[memcask] port out of range\n"); return 1; }
+      opts.port = static_cast<uint16_t>(v);
+    } else if (arg == "--threads") {
+      need_value(&v);
+      if (v < 1) { std::fprintf(stderr, "[memcask] --threads must be >= 1\n"); return 1; }
+      opts.threads = static_cast<int>(v);
+    } else if (arg == "--backlog") {
+      need_value(&v);
+      opts.backlog = static_cast<int>(v);
+    } else if (arg == "--help" || arg == "-h") {
+      Usage(argv[0]);
+      return 0;
+    } else if (!arg.empty() && arg[0] != '-' && ParseUInt(arg.c_str(), &v) &&
+               v <= 65535) {
+      opts.port = static_cast<uint16_t>(v);  // legacy positional port
+    } else {
+      std::fprintf(stderr, "[memcask] unknown option: %s\n", arg.c_str());
+      Usage(argv[0]);
       return 1;
     }
   }
 
-  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listen_fd < 0) {
-    std::perror("[memcask] socket");
+  memcask::Store store;
+  memcask::Server server(opts, &store);
+
+  std::string err;
+  if (!server.Start(&err)) {
+    std::fprintf(stderr, "[memcask] start failed: %s\n", err.c_str());
     return 1;
   }
 
-  // Allow immediate rebind after restart instead of waiting out TIME_WAIT.
-  int reuse = 1;
-  if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
-                   sizeof(reuse)) < 0) {
-    std::perror("[memcask] setsockopt");
-    ::close(listen_fd);
-    return 1;
-  }
+  std::fprintf(stderr,
+               "[memcask] listening on 127.0.0.1:%u  poller=%s  threads=%d\n",
+               static_cast<unsigned>(server.port()), memcask::Poller::BackendName(),
+               opts.threads);
+  std::fflush(stderr);
 
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(static_cast<uint16_t>(port));
+  server.StartAcceptor();
 
-  if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-    std::perror("[memcask] bind");
-    ::close(listen_fd);
-    return 1;
-  }
+  // The signal handler only flips a flag; all teardown happens here, off the
+  // signal stack.
+  timespec tick{0, 100 * 1000 * 1000};
+  while (!g_stop) nanosleep(&tick, nullptr);
 
-  if (::listen(listen_fd, kBacklog) < 0) {
-    std::perror("[memcask] listen");
-    ::close(listen_fd);
-    return 1;
-  }
+  std::fprintf(stderr, "\n[memcask] shutting down\n");
+  server.Stop();
 
-  std::fprintf(stderr, "[memcask] echo server listening on 127.0.0.1:%d\n",
-               port);
-
-  // Single-threaded and strictly serial: one client at a time. This is the
-  // limitation the planned epoll event loop is meant to remove.
-  for (;;) {
-    sockaddr_in peer{};
-    socklen_t peer_len = sizeof(peer);
-    int client_fd =
-        ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-    if (client_fd < 0) {
-      if (errno == EINTR) continue;
-      std::perror("[memcask] accept");
-      break;
-    }
-
-    char ip[INET_ADDRSTRLEN] = {0};
-    ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
-    std::fprintf(stderr, "[memcask] accepted connection from %s:%d\n", ip,
-                 ntohs(peer.sin_port));
-
-    HandleConnection(client_fd);
-    ::close(client_fd);
-  }
-
-  ::close(listen_fd);
+  memcask::StatsSnapshot s = server.Snapshot();
+  std::fprintf(stderr,
+               "[memcask] served %llu commands over %llu connections "
+               "(%llu bytes in, %llu bytes out)\n",
+               static_cast<unsigned long long>(s.commands),
+               static_cast<unsigned long long>(s.connections_opened),
+               static_cast<unsigned long long>(s.bytes_in),
+               static_cast<unsigned long long>(s.bytes_out));
   return 0;
 }

@@ -1,5 +1,6 @@
 # Build directories
 build/
+build-san-*/
 cmake-build-*/
 out/
 
@@ -31,3 +32,6 @@ memcask
 .idea/
 .cache/
 .DS_Store
+
+# Claude Code local settings
+.claude/

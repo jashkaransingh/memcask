@@ -1,0 +1,38 @@
+date:     2026-08-22T13:49:51Z
+host:     Linux 6.8.0-117-generic aarch64
+compiler: c++ (Debian 12.2.0-14+deb12u1) 12.2.0
+backend:  epoll
+flags:    thread
+
+== build-san-thread/bin/test_protocol
+protocol tests
+  resp array                                     ok
+  inline command                                 ok
+  every prefix is incomplete                     ok
+  pipelined requests                             ok
+  binary safe value                              ok
+  empty array is a no-op                         ok
+  malformed input                                ok
+  unterminated header is bounded                 ok
+  reply encoding                                 ok
+  encode/parse round trip                        ok
+  buffer compacts and grows                      ok
+protocol: all checks passed
+== build-san-thread/bin/test_server
+server tests (poller=epoll)
+  basic commands                                 ok
+  arity and unknown command                      ok
+  command split across segments                  ok
+  pipelining                                     ok
+  large value round trip                         ok
+  backpressure on unread replies                 ok
+  quit closes connection                         ok
+  protocol error closes connection               ok
+  concurrent clients                             ok
+  connection churn                               ok
+  connections spread across loops                ok
+  info reports backend                           ok
+server: all checks passed
+all tests passed
+
+exit status: 0
