@@ -5,11 +5,12 @@ build-cmake/
 cmake-build-*/
 out/
 
-# CMake artifacts
+# CMake artifacts. CMake is used out of source, so its generated Makefile
+# lands under one of the build directories above and needs no rule here; a
+# blanket "Makefile" pattern would ignore this project's own Makefile.
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
-Makefile
 compile_commands.json
 CTestTestfile.cmake
 _deps/
