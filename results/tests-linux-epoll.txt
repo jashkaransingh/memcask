@@ -1,4 +1,4 @@
-date:     2026-08-22T14:29:44Z
+date:     2026-08-22T14:42:28Z
 host:     Linux 6.8.0-117-generic aarch64
 compiler: c++ (Debian 12.2.0-14+deb12u1) 12.2.0
 backend:  epoll
@@ -19,7 +19,7 @@ lru tests
   hit rate shape                                 ok
   eviction is per-shard                          ok
   tiny budget is floored                         ok
-    8 threads over 16 shards under eviction: 10221 hits, 0 bad values, 128614 evictions, 126848/131072 bytes
+    8 threads over 16 shards under eviction: 10154 hits, 0 bad values, 128428 evictions, 126346/131072 bytes
   concurrent eviction stays consistent           ok
 lru: all checks passed
 == build/bin/test_protocol
@@ -36,6 +36,26 @@ protocol tests
   encode/parse round trip                        ok
   buffer compacts and grows                      ok
 protocol: all checks passed
+== build/bin/test_replication
+replication tests
+  log append and read                            ok
+  log ring wraps and reports falling behind      ok
+  shard records only while attached              ok
+  shard logs sets, deletes and evictions         ok
+  snapshot matches log boundary                  ok
+    snapshot carried 2000 keys, tail applied 2000 entries
+  replica reconstructs state                     ok
+  deletes and overwrites propagate               ok
+    primary kept 192 of 3000 keys after 2808 evictions; replica holds 192
+  evictions propagate                            ok
+    6 threads x 4000 ops converged on 2407 keys
+  concurrent writes converge                     ok
+    log capacity 2: 1 replicas dropped for falling behind, 2 reconnects, converged on 3000 keys
+  falling behind triggers resync                 ok
+  sync does not block the event loop             ok
+  no recording without replicas                  ok
+  sync refused when disabled                     ok
+replication: all checks passed
 == build/bin/test_server
 server tests (poller=epoll)
   basic commands                                 ok
@@ -70,7 +90,7 @@ shard tests
   hash table grows and keeps everything          ok
   collision chains                               ok
   concurrent disjoint keys                       ok
-    160674 concurrent reads on contended keys, 0 corrupt
+    160682 concurrent reads on contended keys, 0 corrupt
   concurrent same keys never corrupt             ok
   concurrent insert/erase/get                    ok
   single shard under contention                  ok

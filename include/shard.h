@@ -43,14 +43,20 @@
 //     the memory budget, so eviction runs under the shard lock already held
 //     and never needs a global view. See lru_cache.h.
 //
+//   * Each shard also owns an operation log, appended under the same lock, so
+//     replication inherits per-key ordering for free and adds no new
+//     synchronization to the write path. See oplog.h.
+//
 //   * Lock type is std::mutex. A shared_mutex is worth measuring for
 //     read-heavy workloads, but reader-writer locks cost more per acquire and
 //     LRU eviction makes even GET a writer, so it is a benchmark decision
 //     rather than an assumption.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -59,6 +65,7 @@
 #include "hash.h"
 #include "hash_table.h"
 #include "lru_cache.h"
+#include "oplog.h"
 
 namespace memcask {
 
@@ -112,16 +119,35 @@ class ShardedMap {
   // the entry itself.
   bool Set(std::string_view key, std::string_view value) {
     uint64_t h = HashKey(key);
-    Shard& s = shards_[IndexFromHash(h)];
+    size_t index = IndexFromHash(h);
+    Shard& s = shards_[index];
     std::lock_guard<std::mutex> lock(s.mu);
-    return s.cache.Put(key, h, value);
+    if (!s.log.recording()) return s.cache.Put(key, h, value);
+
+    // Reused per thread so the eviction path does not hit the allocator on
+    // every write. Only ever touched while a shard lock is held.
+    static thread_local std::vector<std::string> evicted;
+    evicted.clear();
+    if (!s.cache.Put(key, h, value, &evicted)) return false;
+    // Order matters: the insert happened before the evictions it caused, and
+    // the log replays in the order it records.
+    s.log.Append(index, OpType::kSet, key, value);
+    for (const std::string& gone : evicted) {
+      s.log.Append(index, OpType::kDel, gone, std::string_view());
+    }
+    return true;
   }
 
   bool Erase(std::string_view key) {
     uint64_t h = HashKey(key);
-    Shard& s = shards_[IndexFromHash(h)];
+    size_t index = IndexFromHash(h);
+    Shard& s = shards_[index];
     std::lock_guard<std::mutex> lock(s.mu);
-    return s.cache.Erase(key, h);
+    if (!s.cache.Erase(key, h)) return false;
+    if (s.log.recording()) {
+      s.log.Append(index, OpType::kDel, key, std::string_view());
+    }
+    return true;
   }
 
   // Sums the shards one lock at a time, so the result is a running total
@@ -214,6 +240,75 @@ class ShardedMap {
     return s.cache.LongestChain();
   }
 
+  // ------------------------------------------------------------ replication
+
+  // Turns on operation logging. Reference counted, so a second replica
+  // attaching does not disturb the first. The capacity is per shard.
+  void AttachReplica(size_t log_capacity) {
+    if (attached_replicas_.fetch_add(1) == 0) {
+      for (Shard& s : shards_) {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.log.StartRecording(log_capacity);
+      }
+    }
+  }
+
+  // Turns logging back off once the last replica is gone, so a primary with
+  // no followers pays nothing for replication.
+  void DetachReplica() {
+    if (attached_replicas_.fetch_sub(1) == 1) {
+      for (Shard& s : shards_) {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.log.StopRecording();
+      }
+    }
+  }
+
+  int AttachedReplicas() const { return attached_replicas_.load(); }
+
+  // Copies one shard's contents together with the sequence its tail should
+  // resume from, both read under the same lock so no mutation can slip
+  // between them. Snapshotting shard by shard means writers to one shard
+  // stall only while that shard is copied, and there is no cross-shard
+  // instant to be consistent about anyway.
+  void SnapshotShard(size_t index, uint64_t* resume_seq,
+                     std::vector<std::pair<std::string, std::string>>* out) const {
+    const Shard& s = shards_[index];
+    std::lock_guard<std::mutex> lock(s.mu);
+    *resume_seq = s.log.LastSeq() + 1;
+    s.cache.CopyAll(out);
+  }
+
+  ReplicationLog::ReadStatus ReadLog(size_t index, uint64_t from,
+                                     size_t max_entries,
+                                     std::vector<LogEntry>* out) const {
+    const Shard& s = shards_[index];
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.log.ReadFrom(from, max_entries, out);
+  }
+
+  uint64_t ShardLastSeq(size_t index) const {
+    const Shard& s = shards_[index];
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.log.LastSeq();
+  }
+
+  uint64_t ShardLogDropped(size_t index) const {
+    const Shard& s = shards_[index];
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.log.Dropped();
+  }
+
+  // Copies every key and value out, one shard lock at a time. Like Size(),
+  // this is a running view rather than an instant, which is the right trade
+  // for a diagnostic.
+  void CopyAll(std::vector<std::pair<std::string, std::string>>* out) const {
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      s.cache.CopyAll(out);
+    }
+  }
+
   // Runs the LRU list consistency check on every shard. Tests use this after
   // concurrent workloads to confirm no splice was lost.
   bool CheckInvariants() const {
@@ -228,6 +323,7 @@ class ShardedMap {
   struct alignas(64) Shard {
     mutable std::mutex mu;
     LruCache cache;
+    ReplicationLog log;
   };
 
   size_t IndexFromHash(uint64_t h) const {
@@ -239,6 +335,7 @@ class ShardedMap {
   std::vector<Shard> shards_;
   unsigned shard_bits_ = 0;
   size_t shard_budget_ = kUnboundedBudget;
+  std::atomic<int> attached_replicas_{0};
 };
 
 }  // namespace memcask

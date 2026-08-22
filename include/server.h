@@ -36,6 +36,8 @@ struct ServerOptions {
   // Total value-store budget in bytes, split evenly across the shards.
   // Zero disables eviction entirely.
   size_t memory_bytes = 256u * 1024 * 1024;
+  // Reported by INFO; set to "replica" when following a primary.
+  const char* role = "primary";
   // Stop reading from a connection once its pending reply bytes cross this
   // mark, so a client that pipelines without reading cannot grow the server's
   // memory without bound.
@@ -65,6 +67,7 @@ struct Connection {
   bool close_after_write = false;
   bool read_paused = false;   // backpressure: reply buffer over high water
   bool in_read = false;       // reentrancy guard for OnReadable
+  bool detached = false;      // fd handed to replication; do not close it
 };
 
 // Padded so that two loops' counters never share a cache line.
@@ -101,6 +104,7 @@ class EventLoop {
   bool ProcessInput(Connection* c);
   void TryFlush(Connection* c);
   void UpdateInterest(Connection* c);
+  void DetachToReplication(Connection* c);
   void ScheduleClose(Connection* c);
   void ReapClosed();
 
@@ -122,7 +126,8 @@ class EventLoop {
 
 class Server {
  public:
-  Server(const ServerOptions& opts, ShardedMap* store);
+  Server(const ServerOptions& opts, ShardedMap* store,
+         ReplicationManager* repl = nullptr);
   ~Server();
 
   // Binds, creates the loops and starts their threads. The acceptor is not

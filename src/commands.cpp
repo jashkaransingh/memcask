@@ -115,14 +115,50 @@ CommandOutcome ExecuteCommand(const Request& req, const ServerContext& ctx,
     char body[512];
     int n = std::snprintf(
         body, sizeof(body),
-        "poller:%s\r\nthreads:%d\r\nshards:%zu\r\nkeys:%zu\r\n"
+        "role:%s\r\npoller:%s\r\nthreads:%d\r\nshards:%zu\r\nkeys:%zu\r\n"
         "bytes_used:%zu\r\nbytes_budget:%s\r\nevictions:%llu\r\n"
         "keyspace_hits:%llu\r\nkeyspace_misses:%llu\r\n",
-        ctx.backend, ctx.threads, ctx.store->ShardCount(), ctx.store->Size(),
+        ctx.role, ctx.backend, ctx.threads, ctx.store->ShardCount(),
+        ctx.store->Size(),
         ctx.store->BytesUsed(), budget_text,
         static_cast<unsigned long long>(ctx.store->Evictions()),
         static_cast<unsigned long long>(ctx.store->Hits()),
         static_cast<unsigned long long>(ctx.store->Misses()));
+    ReplyBulk(out, std::string_view(body, static_cast<size_t>(n)));
+    return CommandOutcome::kContinue;
+  }
+
+  if (EqualsIgnoreCase(cmd, "SYNC")) {
+    if (ctx.repl == nullptr) {
+      ReplyError(out, "ERR replication is disabled on this server");
+      return CommandOutcome::kContinue;
+    }
+    // No reply here: the replication session owns the socket from now on and
+    // the first thing it writes is REPLSTART.
+    return CommandOutcome::kDetachReplica;
+  }
+
+  if (EqualsIgnoreCase(cmd, "REPLINFO")) {
+    char body[512];
+    int n;
+    if (ctx.repl == nullptr) {
+      n = std::snprintf(body, sizeof(body), "replication:disabled\r\n");
+    } else {
+      ReplicationStats r = ctx.repl->Snapshot();
+      n = std::snprintf(
+          body, sizeof(body),
+          "replication:enabled\r\nconnected_replicas:%zu\r\n"
+          "sessions_started:%llu\r\nsessions_ended:%llu\r\n"
+          "entries_sent:%llu\r\nbytes_sent:%llu\r\nresync_failures:%llu\r\n"
+          "recording:%s\r\n",
+          r.connected_replicas,
+          static_cast<unsigned long long>(r.sessions_started),
+          static_cast<unsigned long long>(r.sessions_ended),
+          static_cast<unsigned long long>(r.entries_sent),
+          static_cast<unsigned long long>(r.bytes_sent),
+          static_cast<unsigned long long>(r.resync_failures),
+          ctx.store->AttachedReplicas() > 0 ? "yes" : "no");
+    }
     ReplyBulk(out, std::string_view(body, static_cast<size_t>(n)));
     return CommandOutcome::kContinue;
   }

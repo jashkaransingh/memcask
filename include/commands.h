@@ -11,6 +11,7 @@
 
 #include "buffer.h"
 #include "protocol.h"
+#include "replication.h"
 #include "shard.h"
 
 namespace memcask {
@@ -19,11 +20,16 @@ namespace memcask {
 enum class CommandOutcome {
   kContinue,
   kClose,  // QUIT, or a protocol error the peer cannot recover from
+  // SYNC: the descriptor leaves the event loop for a replication thread, so
+  // no amount of replica slowness can stall the loop serving normal clients.
+  kDetachReplica,
 };
 
 struct ServerContext {
   ShardedMap* store = nullptr;
-  const char* backend = "";   // poller backend name, reported by INFO
+  ReplicationManager* repl = nullptr;  // null when replication is disabled
+  const char* backend = "";            // poller backend name, reported by INFO
+  const char* role = "primary";        // "primary" or "replica"
   int threads = 0;
 };
 

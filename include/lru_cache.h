@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "hash_table.h"
@@ -77,9 +78,10 @@ class LruCache {
   LruCache(const LruCache&) = delete;
   LruCache& operator=(const LruCache&) = delete;
 
-  void SetBudget(size_t byte_budget) {
+  void SetBudget(size_t byte_budget,
+                 std::vector<std::string>* evicted = nullptr) {
     budget_ = byte_budget;
-    EvictUntilUnderBudget();
+    EvictUntilUnderBudget(evicted);
   }
 
   // Reads a value and marks it most recently used.
@@ -107,7 +109,12 @@ class LruCache {
   // Inserts or overwrites. Returns false, leaving the cache untouched, if the
   // entry could not fit even in an empty shard: storing it would mean
   // evicting everything and then evicting the entry itself.
-  bool Put(std::string_view key, uint64_t hash, std::string_view value) {
+  //
+  // Keys dropped to make room are appended to `evicted` when it is non-null.
+  // Replication needs them: a replica that never hears about an eviction
+  // keeps serving a key the primary has already forgotten.
+  bool Put(std::string_view key, uint64_t hash, std::string_view value,
+           std::vector<std::string>* evicted = nullptr) {
     size_t charge = kEntryOverhead + key.size() + value.size();
     if (charge > budget_) return false;
 
@@ -125,7 +132,7 @@ class LruCache {
 
     // The entry just moved to the head, and its own charge fits the budget,
     // so the eviction sweep below can never reach it.
-    EvictUntilUnderBudget();
+    EvictUntilUnderBudget(evicted);
     return true;
   }
 
@@ -150,6 +157,15 @@ class LruCache {
   uint64_t Hits() const { return hits_; }
   uint64_t Misses() const { return misses_; }
   size_t LongestChain() const { return table_.LongestChain(); }
+
+  // Copies every entry out, most recently used first. Used to snapshot a
+  // shard for a replica that is starting from nothing.
+  void CopyAll(std::vector<std::pair<std::string, std::string>>* out) const {
+    out->reserve(out->size() + table_.size());
+    for (const HashTable::Entry* e = head_; e; e = e->lru_next) {
+      out->emplace_back(e->key, e->value);
+    }
+  }
 
   // Keys from most to least recently used. For tests; O(n).
   std::vector<std::string> KeysMruToLru() const {
@@ -223,8 +239,9 @@ class LruCache {
     table_.EraseEntry(e);
   }
 
-  void EvictUntilUnderBudget() {
+  void EvictUntilUnderBudget(std::vector<std::string>* evicted) {
     while (bytes_ > budget_ && tail_ != nullptr) {
+      if (evicted != nullptr) evicted->push_back(tail_->key);
       Drop(tail_);
       ++evictions_;
     }

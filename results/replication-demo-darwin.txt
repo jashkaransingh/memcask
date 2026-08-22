@@ -1,0 +1,40 @@
+date:    2026-08-22T14:44:20Z
+host:    Darwin 25.6.0 arm64
+primary: memcask --port 7921 --threads 4 --shards 16 --memory 0
+replica: memcask --port 7922 --threads 2 --shards 16 --memory 0 --replicaof 7921
+
+wrote 5000 keys to the primary
+replica reached the same key count: yes (within 0s of polling)
+DEL on primary observed as a miss on replica: yes
+
+-- primary DBSIZE / GET repl:42 --
+:4999
+$8
+value-42
+
+-- replica DBSIZE / GET repl:42 --
+:4999
+$8
+value-42
+
+-- primary REPLINFO --
+replication:enabled
+connected_replicas:1
+sessions_started:1
+sessions_ended:0
+entries_sent:5001
+bytes_sent:362593
+resync_failures:0
+recording:yes
+
+-- replica INFO --
+role:replica
+poller:kqueue
+threads:2
+shards:16
+keys:4999
+bytes_used:572677
+bytes_budget:unbounded
+evictions:0
+keyspace_hits:1
+keyspace_misses:1

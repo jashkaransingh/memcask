@@ -115,11 +115,38 @@ void EventLoop::ReapClosed() {
   for (Connection* c : closing_) {
     stats_.connections_closed.fetch_add(1, std::memory_order_relaxed);
     int fd = c->fd;
-    // close() drops the descriptor from epoll/kqueue automatically.
-    if (fd >= 0) ::close(fd);
+    // close() drops the descriptor from epoll/kqueue automatically. A
+    // detached descriptor now belongs to a replication session, which will
+    // close it when that session ends.
+    if (fd >= 0 && !c->detached) ::close(fd);
     conns_.erase(fd);
   }
   closing_.clear();
+}
+
+// Hands the descriptor to the replication manager and drops it from this
+// loop. From here on the socket is driven by a dedicated thread, so a slow or
+// stalled replica cannot hold up any other connection on this loop.
+void EventLoop::DetachToReplication(Connection* c) {
+  // Anything already queued belongs to the client's earlier commands and must
+  // reach it before the replication stream starts. If it will not drain right
+  // now, refuse rather than interleave two protocols on one socket.
+  TryFlush(c);
+  if (c->closed) return;
+  if (!c->out.Empty() || ctx_.repl == nullptr) {
+    ReplyError(&c->out, "ERR cannot start replication on a busy connection");
+    c->close_after_write = true;
+    TryFlush(c);
+    return;
+  }
+
+  poller_.Remove(c->fd);
+  std::string leftover(c->in.Readable());
+  c->in.Consume(c->in.ReadableBytes());
+  if (ctx_.repl->AddReplica(c->fd, std::move(leftover))) {
+    c->detached = true;
+  }
+  ScheduleClose(c);
 }
 
 void EventLoop::OnReadable(Connection* c) {
@@ -187,6 +214,11 @@ bool EventLoop::ProcessInput(Connection* c) {
     if (outcome == CommandOutcome::kClose) {
       c->close_after_write = true;
       break;
+    }
+    if (outcome == CommandOutcome::kDetachReplica) {
+      stats_.commands.fetch_add(executed, std::memory_order_relaxed);
+      DetachToReplication(c);
+      return false;
     }
     if (c->out.ReadableBytes() >= opts_.write_high_water) {
       // Flush what we can; if the peer still is not draining, pause reads
@@ -314,10 +346,14 @@ void EventLoop::Run() {
 
 // ------------------------------------------------------------------- Server
 
-Server::Server(const ServerOptions& opts, ShardedMap* store) : opts_(opts) {
+Server::Server(const ServerOptions& opts, ShardedMap* store,
+               ReplicationManager* repl)
+    : opts_(opts) {
   if (opts_.threads < 1) opts_.threads = 1;
   ctx_.store = store;
+  ctx_.repl = repl;
   ctx_.backend = Poller::BackendName();
+  ctx_.role = opts_.role;
   ctx_.threads = opts_.threads;
 }
 

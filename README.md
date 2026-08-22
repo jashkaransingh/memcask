@@ -19,11 +19,11 @@ hit rate, and what you give up when replication goes asynchronous.
 | --- | --- |
 | Edge-triggered event loop (epoll on Linux, kqueue on macOS/BSD) | Working |
 | Fixed thread pool, one event loop per thread | Working |
-| RESP2 wire protocol: `GET` `SET` `DEL` `EXISTS` `PING` `DBSIZE` `INFO` `QUIT` | Working |
+| RESP2 wire protocol: `GET` `SET` `DEL` `EXISTS` `PING` `DBSIZE` `INFO` `REPLINFO` `SYNC` `QUIT` | Working |
 | Per-connection read/write buffering and write backpressure | Working |
 | Lock-striped sharded map with per-shard mutex | Working |
 | Per-shard LRU eviction with a byte budget | Working |
-| Async op-log replication | Stub, see [`include/replication.h`](include/replication.h) |
+| Async op-log replication with full resync and live tail | Working |
 | Benchmarks | Not started |
 
 Nothing in this README claims a throughput number yet, because nothing has
@@ -57,7 +57,21 @@ Options:
               (default: 4 per hardware thread)
 --memory SIZE total store budget, split evenly across shards; accepts
               k/m/g suffixes, 0 disables eviction (default 256m)
+--repl-log N  op-log ring capacity per shard, in entries; 0 refuses SYNC
+              entirely (default 8192)
+--replicaof N follow the primary listening on 127.0.0.1:N
 ```
+
+Running a replica is two processes:
+
+```bash
+./build/bin/memcask --port 7379                      # primary
+./build/bin/memcask --port 7380 --replicaof 7379     # replica
+```
+
+The replica issues `SYNC`, receives a full snapshot, then applies the live
+tail. `REPLINFO` on the primary reports connected replicas and how much has
+been shipped; `INFO` on either side reports `role:primary` or `role:replica`.
 
 `INFO` reports the live state of all of this. This is a real reply, captured
 by [`scripts/info-sample.sh`](scripts/info-sample.sh) into
@@ -215,13 +229,56 @@ to be under budget, while a slightly warmer key elsewhere is evicted.
   than it looks, and why CLOCK or sampled-LRU, which let reads stay genuinely
   read-only, are worth measuring later.
 
-### 4. Asynchronous op-log replication (not yet implemented)
+### 4. Asynchronous op-log replication
 
-Mutations are appended to an ordered op-log; replicas stream from their last
-acknowledged sequence number and apply entries in order. The primary does not
-wait for acknowledgements, which keeps a network round-trip off the write path
-at the cost of replica lag and a window of write loss if the primary dies.
-Details: [`include/replication.h`](include/replication.h).
+Every mutation is appended to its shard's op-log as it is applied
+([`include/oplog.h`](include/oplog.h)). A replica streams entries in order and
+applies them. Because every operation is a blind overwrite or a delete,
+replaying the same prefix twice is harmless, which is what makes
+reconnect-and-resume simple, and steady-state bandwidth is proportional to the
+write rate rather than to the dataset size.
+([`include/replication.h`](include/replication.h) carries the full design.)
+
+**Per-shard logs, not one global log.** Shards take no lock in common, so
+there is no natural order across them. Serializing every mutation through one
+log behind a shared atomic counter would buy a total order at the price of the
+exact hot spot the sharding exists to remove. Each shard therefore logs
+independently, appending under the lock it already holds. That is enough:
+a key belongs to one shard for its whole life, so per-shard ordering is
+per-key ordering, and a key-value store has no invariant spanning two keys.
+
+**The event loop never touches replication.** When a connection issues `SYNC`,
+its descriptor is removed from that loop's poller and handed to a dedicated
+session thread. No amount of replica slowness can stall the loop serving
+ordinary clients. Nothing signals the session thread when a write lands
+either; it polls the logs on a small time window, so the write path pays no
+wakeup cost at all and replication lag is bounded below by that window.
+
+**Full resync, then tail.** A replica starts from nothing, so it first needs a
+snapshot. Each shard is copied under its own lock together with the sequence
+its tail should resume from, both read in the same critical section so no
+mutation can slip between them. Writers to one shard stall only while that
+shard is copied, and there is no cross-shard instant to be consistent about.
+
+**Evictions replicate as deletes.** A replica that never hears about an
+eviction goes on serving a key the primary has already forgotten, and the two
+diverge with neither side noticing.
+
+**Bounded log, and what happens at the boundary.** The log is a fixed ring.
+A replica that falls so far behind that its cursor has been overwritten is
+dropped with an error rather than being allowed to grow the primary's memory
+without limit; it reconnects and resyncs from scratch. Recording is also
+reference counted and off by default, so a primary with no followers pays
+nothing for replication.
+
+The cost of all this is the deliberate one. The primary returns success
+without waiting for any replica, so replicas lag, reads from a replica are
+eventually consistent, and a primary that dies with un-shipped entries loses
+those writes. Synchronous replication would instead put a network round trip
+on the critical path of every write, which would dominate the latency the
+epoll and sharding work exists to achieve. For a cache that is a reasonable
+bargain; for a system of record it would not be. Failover is out of scope:
+automatic promotion needs consensus to avoid split-brain.
 
 ---
 
@@ -267,6 +324,28 @@ Finally, eight threads run against a budget small enough to force constant
 eviction, after which the doubly-linked list is walked forwards and backwards
 and reconciled against the map on every shard.
 
+`tests/test_replication.cpp` covers the op-log and the streaming. The ring is
+tested directly: sequence numbers stay monotonic across a stop and restart of
+recording, a reader asking for an overwritten sequence is told it has fallen
+behind rather than silently handed the wrong entries, and a snapshot's resume
+point is checked to be exactly one past what the snapshot already contains. At
+the shard level, recording is verified to be off until a replica attaches and
+to survive a second replica detaching, deleting an absent key is verified to
+record nothing, and evictions are verified to be logged as deletes by
+replaying a shard's log into an empty map and comparing.
+
+End to end, a primary and an in-process replica are connected over a real
+socket and compared key by key: 2,000 keys written before the replica connects
+arrive via the snapshot and 2,000 written afterwards arrive via the tail;
+deletes and overwrites propagate; a primary under memory pressure keeps 192 of
+3,000 keys after 2,808 evictions and the replica converges on exactly those
+192, which only happens if evictions replicate. Six threads running 4,000
+mixed operations each converge on identical state. A replica deliberately
+starved with a two-entry log is dropped for falling behind, reconnects, and
+still converges. Finally, with the server pinned to a single event loop
+thread, a 20,000-key snapshot streams while an ordinary client runs 200
+commands, all 200 of which are served.
+
 `tests/test_server.cpp` drives a real server over real sockets: commands split
 one byte at a time, 500 pipelined commands in a single write, a 4 MB value
 round-tripped through the partial-write path, 16 MB of replies queued against a
@@ -285,6 +364,12 @@ Committed transcripts under [`results/`](results/):
 | Linux, epoll, ThreadSanitizer | [`results/tests-linux-epoll-san-thread.txt`](results/tests-linux-epoll-san-thread.txt) |
 | Linux, epoll, Address + UndefinedBehavior sanitizers | [`results/tests-linux-epoll-san-address+undefined.txt`](results/tests-linux-epoll-san-address+undefined.txt) |
 | macOS 25.6.0 arm64, Apple clang 17.0.0, kqueue | [`results/tests-darwin-kqueue.txt`](results/tests-darwin-kqueue.txt) |
+
+Two further transcripts come from running the real binary as two processes, a
+primary and a `--replicaof` replica, via
+[`scripts/replication-demo.sh`](scripts/replication-demo.sh):
+[`results/replication-demo-linux.txt`](results/replication-demo-linux.txt) and
+[`results/replication-demo-darwin.txt`](results/replication-demo-darwin.txt).
 
 Sanitizer runs are Linux-only. Under Apple clang 17 on macOS 26.6 the
 ThreadSanitizer runtime crashes during initialization and the
@@ -325,7 +410,7 @@ scripts/linux.sh 'make -j6 check'
       stripes, a hash with real avalanche.
 - [x] Per-shard LRU eviction: byte-based budgets, intrusive list nodes, O(1)
       touch and evict.
-- [ ] Async replication: op-log, replica sessions, batching, acks, and a
+- [x] Async replication: op-log, replica sessions, batching, acks, and a
       full-resync path for followers that fall too far behind.
 - [ ] Benchmarking: sustained throughput against connection count and thread
       count, measured on the machine at hand.

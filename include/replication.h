@@ -1,99 +1,236 @@
 #pragma once
 
-// =============================================================================
-// STUB -- DESIGN NOTES ONLY. Nothing here is implemented yet.
-// =============================================================================
-//
-// Asynchronous op-log replication
-// -------------------------------
+// Asynchronous op-log replication.
 //
 // The goal
 //
 //   Let one or more read replicas follow a primary, so reads can fan out and
-//   so a primary failure doesn't take the whole dataset with it.
+//   so a primary failure does not take the whole dataset with it.
 //
-// The approach: ship the operations, not the state
+// Ship the operations, not the state
 //
-//   Every mutating command (SET, DEL, and later EXPIRE) is appended to an
-//   ordered op-log as it is applied on the primary:
+//   Every mutation is appended to its shard's op-log as it is applied (see
+//   oplog.h). A replica streams entries in order and applies them. Because
+//   every operation is a blind overwrite or a delete, replaying the same
+//   prefix twice is harmless, which is what makes reconnect-and-resume
+//   simple. Steady-state bandwidth is proportional to the write rate rather
+//   than to the dataset size.
 //
-//     seq  op   key      value
-//     ---  ---  -------  ---------
-//     41   SET  user:7   {"n":...}
-//     42   DEL  sess:9
-//     43   SET  user:7   {"n":...}
+//   Evictions are replicated as deletes. A replica that never hears about an
+//   eviction goes on serving a key the primary has already forgotten, and the
+//   two diverge silently.
 //
-//   Replicas hold a cursor into this log, stream entries from their last
-//   acknowledged sequence number, and apply them in order. Because the log is
-//   totally ordered and every operation is a blind overwrite or delete,
-//   applying the same prefix twice is harmless -- replay is idempotent, which
-//   is what makes reconnect-and-resume simple.
+// Why asynchronous, and what it costs
 //
-//   Shipping operations rather than snapshots keeps steady-state bandwidth
-//   proportional to the write rate rather than to the dataset size.
+//   The primary appends under the shard lock it already holds and returns
+//   success immediately, without waiting for any replica. Everything else
+//   happens on a per-replica thread that the event loop never touches: when a
+//   connection issues SYNC, its descriptor is removed from that loop's poller
+//   and handed to a session thread, so no amount of replica slowness can stall
+//   the loop serving ordinary clients.
 //
-// Why asynchronous
+//   Synchronous replication would instead put a network round trip on the
+//   critical path of every write, which would dominate the latency the epoll
+//   and sharding work exists to achieve. Async keeps writes fast and accepts
+//   the consequences: replicas lag, reads from a replica are eventually
+//   consistent, and a primary that dies with un-shipped entries loses those
+//   writes. For a cache that is a reasonable bargain. For a system of record
+//   it would not be.
 //
-//   The primary appends to the log and returns success to the client
-//   immediately, without waiting for any replica to acknowledge. Replication
-//   proceeds on its own thread.
+// Full resync, then tail
 //
-//   This is the deliberate trade at the center of the design. Synchronous
-//   replication would put a network round-trip on the critical path of every
-//   write, which would dominate the microsecond-scale latency the epoll +
-//   sharding work exists to achieve. Async keeps writes fast, and accepts the
-//   consequence: replicas lag, reads from a replica are eventually consistent,
-//   and a primary that dies with un-shipped log entries loses those writes.
-//   For a cache, that is a reasonable bargain -- for a system of record it
-//   would not be.
+//   A replica starts from nothing, so it first needs a snapshot. Each shard is
+//   copied under its own lock together with the sequence number its tail
+//   should resume from, both read in the same critical section so no mutation
+//   can slip between them. Writers to one shard stall only while that shard is
+//   copied, and there is no cross-shard instant to be consistent about: a key
+//   lives in exactly one shard, so a per-shard-consistent snapshot plus that
+//   shard's tail reproduces every key exactly.
 //
-// Design decisions to make when this is implemented
+//   A replica that falls so far behind that the bounded log has overwritten
+//   its cursor is dropped with an error rather than being allowed to grow the
+//   primary's memory without limit. It reconnects and resyncs from scratch.
 //
-//   * Log ordering vs. sharding. Shards are independent and lock-free with
-//     respect to each other, so there is no natural global order across them.
-//     Either accept a per-shard log with per-shard sequence numbers (cheap,
-//     no cross-shard ordering guarantees), or serialize through one log with
-//     an atomic counter (globally ordered, but a shared hot spot that partly
-//     undoes the sharding). Per-shard logs are the better starting point.
+// Batching and heartbeats
 //
-//   * Bounded buffering. The log cannot grow without limit when a replica
-//     falls behind. Cap it, and when a replica falls off the end, drop it into
-//     a full-resync path rather than letting the primary OOM.
+//   One network write per operation would be brutal, so entries are coalesced
+//   into batches bounded by an entry count and by a small time window. That
+//   window is also what keeps the write path free of any wakeup cost: nothing
+//   signals the session thread, it simply polls the logs on its own schedule.
+//   Replication lag is therefore bounded below by that window. An idle stream
+//   sends periodic heartbeats so a dead peer is noticed.
 //
-//   * Full resync. A new or too-far-behind replica needs a consistent
-//     snapshot plus the log offset it corresponds to. Taking that snapshot
-//     without stalling writes is the genuinely hard part.
+// Out of scope
 //
-//   * Batching. One network write per operation would be brutal. Coalesce
-//     entries into batches bounded by size and by a small time window,
-//     trading a little replica lag for a lot of syscall amortization.
+//   Failover. Automatic promotion needs consensus to avoid split-brain, and
+//   that is a much larger project than replication itself.
 //
-//   * Backpressure and heartbeats. Replicas acknowledge sequence numbers so
-//     the primary can measure lag and reclaim log space; idle heartbeats keep
-//     the connection warm and make failure detection timely.
+// Wire format
 //
-//   * Failover is explicitly out of scope for now. Automatic promotion needs
-//     consensus to avoid split-brain, and that is a much larger project than
-//     replication itself.
+//   All frames are RESP arrays, so both ends reuse the ordinary parser.
 //
-// Sketch of the eventual interface
+//     replica -> primary   SYNC
+//                          REPLACK <shard> <seq>
 //
-//   struct LogEntry { uint64_t seq; OpType op; std::string key, value; };
-//
-//   class ReplicationLog {          // primary side
-//    public:
-//     uint64_t Append(const LogEntry& entry);
-//     size_t ReadFrom(uint64_t seq, std::vector<LogEntry>* out);
-//   };
-//
-//   class ReplicaSession {          // one per follower
-//    public:
-//     void Run();                   // stream, batch, await acks, resync
-//     uint64_t AckedSeq() const;
-//   };
+//     primary -> replica   REPLSTART <shard_count>
+//                          SNAP <shard> <key> <value>
+//                          SNAPEND <shard> <resume_seq>
+//                          REPLEND
+//                          REPLOP <shard> <seq> SET <key> <value>
+//                          REPLOP <shard> <seq> DEL <key>
+//                          REPLPING
+//                          REPLERR <message>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "buffer.h"
+#include "oplog.h"
+#include "protocol.h"
+#include "shard.h"
 
 namespace memcask {
 
-// Intentionally empty. See the design notes above.
+struct ReplicationOptions {
+  // Op-log ring capacity per shard, in entries.
+  size_t log_capacity = 8192;
+  // Upper bound on entries pulled from one shard per batch.
+  size_t batch_entries = 512;
+  // How long a session sleeps when every log is drained. This is the floor on
+  // replication lag and the reason the write path needs no wakeup at all.
+  int batch_window_ms = 2;
+  // Idle time before a heartbeat frame is sent.
+  int heartbeat_ms = 1000;
+  // A send that cannot complete in this long means the peer is gone.
+  int send_timeout_s = 30;
+};
+
+struct ReplicaStats {
+  uint64_t entries_sent = 0;
+  uint64_t bytes_sent = 0;
+  uint64_t snapshot_keys = 0;
+  uint64_t ack_frames = 0;
+  bool snapshot_done = false;
+};
+
+struct ReplicationStats {
+  size_t connected_replicas = 0;
+  uint64_t sessions_started = 0;
+  uint64_t sessions_ended = 0;
+  uint64_t entries_sent = 0;
+  uint64_t bytes_sent = 0;
+  uint64_t resync_failures = 0;  // replicas dropped for falling off the log
+};
+
+class ReplicationManager;
+
+// Primary side: one per attached replica, running on its own thread.
+class ReplicaSession {
+ public:
+  ReplicaSession(int fd, std::string initial_input, ShardedMap* store,
+                 const ReplicationOptions& opts, ReplicationManager* owner);
+  ~ReplicaSession();
+
+  void Run();
+  void Stop() { running_.store(false, std::memory_order_release); }
+  bool finished() const { return finished_.load(std::memory_order_acquire); }
+  ReplicaStats stats() const;
+
+ private:
+  bool SendSnapshot(std::vector<uint64_t>* cursors);
+  bool StreamTail(std::vector<uint64_t>* cursors);
+  bool Flush();
+  void DrainAcks();
+
+  int fd_;
+  std::string pending_input_;
+  ShardedMap* store_;
+  ReplicationOptions opts_;
+  ReplicationManager* owner_;
+  Buffer out_;
+  Buffer acks_;
+  std::atomic<bool> running_{true};
+  std::atomic<bool> finished_{false};
+
+  mutable std::mutex stats_mu_;
+  ReplicaStats stats_;
+};
+
+// Primary side: owns the session threads. Adding a replica never blocks the
+// caller, which is what lets an event loop hand off a descriptor directly.
+class ReplicationManager {
+ public:
+  ReplicationManager(ShardedMap* store, const ReplicationOptions& opts);
+  ~ReplicationManager();
+
+  // Takes ownership of `fd`. `initial_input` is whatever the client had
+  // already pipelined behind its SYNC.
+  bool AddReplica(int fd, std::string initial_input);
+
+  void StopAll();
+  ReplicationStats Snapshot() const;
+
+  void NoteSessionEnded(uint64_t entries, uint64_t bytes, bool resync_failure);
+
+ private:
+  void ReapFinished();
+
+  ShardedMap* store_;
+  ReplicationOptions opts_;
+
+  mutable std::mutex mu_;
+  std::vector<std::unique_ptr<ReplicaSession>> sessions_;
+  std::vector<std::thread> threads_;
+  uint64_t sessions_started_ = 0;
+  uint64_t sessions_ended_ = 0;
+  uint64_t entries_sent_ = 0;
+  uint64_t bytes_sent_ = 0;
+  uint64_t resync_failures_ = 0;
+  bool stopped_ = false;
+};
+
+// Replica side: connects to a primary, applies the stream into a local store,
+// and resyncs from scratch whenever the connection breaks.
+class ReplicaClient {
+ public:
+  ReplicaClient(ShardedMap* store, uint16_t primary_port,
+                const ReplicationOptions& opts);
+  ~ReplicaClient();
+
+  void Start();
+  void Stop();
+
+  struct Status {
+    bool connected = false;
+    bool snapshot_done = false;
+    uint64_t applied = 0;
+    uint64_t snapshot_keys = 0;
+    uint64_t connects = 0;
+    uint64_t disconnects = 0;
+    std::vector<uint64_t> applied_seqs;  // per shard
+  };
+  Status GetStatus() const;
+
+ private:
+  void Loop();
+  bool RunSession(int fd);
+  bool ApplyFrame(const Request& req, int fd, bool* fatal);
+  void SendAcks(int fd);
+
+  ShardedMap* store_;
+  uint16_t primary_port_;
+  ReplicationOptions opts_;
+  std::thread thread_;
+  std::atomic<bool> running_{false};
+
+  mutable std::mutex mu_;
+  Status status_;
+  bool acks_dirty_ = false;
+};
 
 }  // namespace memcask

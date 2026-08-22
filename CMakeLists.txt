@@ -18,6 +18,7 @@ add_library(memcask_core STATIC
   src/poller.cpp
   src/protocol.cpp
   src/commands.cpp
+  src/replication.cpp
   src/server.cpp
 )
 target_include_directories(memcask_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

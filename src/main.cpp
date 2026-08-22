@@ -6,10 +6,12 @@
 #include <cctype>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <string>
 #include <thread>
 
 #include "poller.h"
+#include "replication.h"
 #include "server.h"
 #include "shard.h"
 
@@ -22,7 +24,7 @@ void OnSignal(int) { g_stop = 1; }
 void Usage(const char* argv0) {
   std::fprintf(stderr,
                "usage: %s [--port N] [--threads N] [--backlog N] [--shards N]\n"
-               "       [--memory SIZE]\n"
+               "       [--memory SIZE] [--repl-log N] [--replicaof N]\n"
                "\n"
                "  --port N      TCP port to listen on (default 7379, 0 = pick "
                "a free one)\n"
@@ -35,7 +37,10 @@ void Usage(const char* argv0) {
                "  --memory SIZE total store budget, split evenly across "
                "shards;\n"
                "                accepts k/m/g suffixes, 0 disables eviction "
-               "(default 256m)\n",
+               "(default 256m)\n"
+               "  --repl-log N  op-log ring capacity per shard, in entries;\n"
+               "                0 refuses SYNC entirely (default 8192)\n"
+               "  --replicaof N follow the primary listening on 127.0.0.1:N\n",
                argv0);
 }
 
@@ -76,6 +81,8 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, OnSignal);
 
   memcask::ServerOptions opts;
+  memcask::ReplicationOptions repl_opts;
+  uint16_t primary_port = 0;
   unsigned hw = std::thread::hardware_concurrency();
   opts.threads = hw > 0 ? static_cast<int>(hw) : 4;
 
@@ -104,6 +111,16 @@ int main(int argc, char** argv) {
     } else if (arg == "--shards") {
       need_value(&v);
       opts.shards = static_cast<size_t>(v);
+    } else if (arg == "--repl-log") {
+      need_value(&v);
+      repl_opts.log_capacity = static_cast<size_t>(v);
+    } else if (arg == "--replicaof") {
+      need_value(&v);
+      if (v <= 0 || v > 65535) {
+        std::fprintf(stderr, "[memcask] --replicaof needs a port\n");
+        return 1;
+      }
+      primary_port = static_cast<uint16_t>(v);
     } else if (arg == "--memory") {
       unsigned long long bytes = 0;
       if (i + 1 >= argc || !ParseSize(argv[i + 1], &bytes)) {
@@ -125,8 +142,20 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (primary_port != 0) opts.role = "replica";
+
   memcask::ShardedMap store(opts.shards, opts.memory_bytes);
-  memcask::Server server(opts, &store);
+  memcask::ReplicationManager repl(&store, repl_opts);
+  memcask::Server server(opts, &store,
+                         repl_opts.log_capacity > 0 ? &repl : nullptr);
+
+  // A replica follows one primary and serves reads of what it has applied.
+  // Chaining is not special-cased: a replica may itself have followers.
+  std::unique_ptr<memcask::ReplicaClient> follower;
+  if (primary_port != 0) {
+    follower = std::make_unique<memcask::ReplicaClient>(&store, primary_port,
+                                                        repl_opts);
+  }
 
   std::string budget_text =
       store.EffectiveBudget() == memcask::kUnboundedBudget
@@ -147,6 +176,12 @@ int main(int argc, char** argv) {
                store.ShardCount(), budget_text.c_str());
   std::fflush(stderr);
 
+  if (follower) {
+    std::fprintf(stderr, "[memcask] following primary on 127.0.0.1:%u\n",
+                 static_cast<unsigned>(primary_port));
+    follower->Start();
+  }
+
   server.StartAcceptor();
 
   // The signal handler only flips a flag; all teardown happens here, off the
@@ -155,6 +190,8 @@ int main(int argc, char** argv) {
   while (!g_stop) nanosleep(&tick, nullptr);
 
   std::fprintf(stderr, "\n[memcask] shutting down\n");
+  if (follower) follower->Stop();
+  repl.StopAll();
   server.Stop();
 
   memcask::StatsSnapshot s = server.Snapshot();
