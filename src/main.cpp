@@ -3,6 +3,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <ctime>
 #include <string>
@@ -20,7 +21,8 @@ void OnSignal(int) { g_stop = 1; }
 
 void Usage(const char* argv0) {
   std::fprintf(stderr,
-               "usage: %s [--port N] [--threads N] [--backlog N]\n"
+               "usage: %s [--port N] [--threads N] [--backlog N] [--shards N]\n"
+               "       [--memory SIZE]\n"
                "\n"
                "  --port N      TCP port to listen on (default 7379, 0 = pick "
                "a free one)\n"
@@ -29,8 +31,31 @@ void Usage(const char* argv0) {
                "  --backlog N   listen backlog (default 1024)\n"
                "  --shards N    storage stripes, rounded up to a power of "
                "two\n"
-               "                (default: 4 per hardware thread)\n",
+               "                (default: 4 per hardware thread)\n"
+               "  --memory SIZE total store budget, split evenly across "
+               "shards;\n"
+               "                accepts k/m/g suffixes, 0 disables eviction "
+               "(default 256m)\n",
                argv0);
+}
+
+// Accepts a plain byte count or one with a k/m/g suffix.
+bool ParseSize(const char* s, unsigned long long* out) {
+  char* end = nullptr;
+  unsigned long long v = std::strtoull(s, &end, 10);
+  if (end == s) return false;
+  unsigned long long scale = 1;
+  if (*end != '\0') {
+    char suffix = static_cast<char>(std::tolower(*end));
+    if (end[1] != '\0') return false;
+    if (suffix == 'k') scale = 1024ull;
+    else if (suffix == 'm') scale = 1024ull * 1024;
+    else if (suffix == 'g') scale = 1024ull * 1024 * 1024;
+    else return false;
+  }
+  if (v > (~0ull) / scale) return false;
+  *out = v * scale;
+  return true;
 }
 
 bool ParseUInt(const char* s, long* out) {
@@ -79,6 +104,14 @@ int main(int argc, char** argv) {
     } else if (arg == "--shards") {
       need_value(&v);
       opts.shards = static_cast<size_t>(v);
+    } else if (arg == "--memory") {
+      unsigned long long bytes = 0;
+      if (i + 1 >= argc || !ParseSize(argv[i + 1], &bytes)) {
+        std::fprintf(stderr, "[memcask] --memory needs a size, e.g. 256m\n");
+        return 1;
+      }
+      ++i;
+      opts.memory_bytes = static_cast<size_t>(bytes);
     } else if (arg == "--help" || arg == "-h") {
       Usage(argv[0]);
       return 0;
@@ -92,8 +125,13 @@ int main(int argc, char** argv) {
     }
   }
 
-  memcask::ShardedMap store(opts.shards);
+  memcask::ShardedMap store(opts.shards, opts.memory_bytes);
   memcask::Server server(opts, &store);
+
+  std::string budget_text =
+      store.EffectiveBudget() == memcask::kUnboundedBudget
+          ? std::string("unbounded")
+          : std::to_string(store.EffectiveBudget()) + " bytes";
 
   std::string err;
   if (!server.Start(&err)) {
@@ -103,10 +141,10 @@ int main(int argc, char** argv) {
 
   std::fprintf(stderr,
                "[memcask] listening on 127.0.0.1:%u  poller=%s  threads=%d  "
-               "shards=%zu\n",
+               "shards=%zu  budget=%s\n",
                static_cast<unsigned>(server.port()),
                memcask::Poller::BackendName(), opts.threads,
-               store.ShardCount());
+               store.ShardCount(), budget_text.c_str());
   std::fflush(stderr);
 
   server.StartAcceptor();

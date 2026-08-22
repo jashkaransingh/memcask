@@ -33,6 +33,9 @@ struct ServerOptions {
   bool tcp_nodelay = true;
   // Storage stripes. Zero selects four per hardware thread.
   size_t shards = 0;
+  // Total value-store budget in bytes, split evenly across the shards.
+  // Zero disables eviction entirely.
+  size_t memory_bytes = 256u * 1024 * 1024;
   // Stop reading from a connection once its pending reply bytes cross this
   // mark, so a client that pipelines without reading cannot grow the server's
   // memory without bound.

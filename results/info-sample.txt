@@ -1,0 +1,14 @@
+date:    2026-08-22T14:31:35Z
+host:    Darwin 25.6.0 arm64
+command: memcask --port 7911 --threads 4 --shards 32 --memory 1m
+load:    6000 SET of a 64 byte value, then 4000 GET, over one connection
+
+poller:kqueue
+threads:4
+shards:32
+keys:5915
+bytes_used:998638
+bytes_budget:1048576
+evictions:85
+keyspace_hits:3915
+keyspace_misses:85

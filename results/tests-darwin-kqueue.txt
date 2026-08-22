@@ -1,9 +1,27 @@
-date:     2026-08-22T13:56:56Z
+date:     2026-08-22T14:29:42Z
 host:     Darwin 25.6.0 arm64
 compiler: Apple clang version 17.0.0 (clang-1700.6.4.2)
 backend:  kqueue
 flags:    none
 
+== build/bin/test_lru
+lru tests
+  recency ordering                               ok
+  byte accounting                                ok
+  evicts least recently used                     ok
+  large value evicts several                     ok
+  oversized value rejected                       ok
+    200000 random ops, budget 65536: peak bytes 65536, 0 ops over budget, 89593 evictions
+  budget holds under random workload             ok
+  eviction count is exact                        ok
+    working set fits in cache: hit rate 0.9500 over 4000 lookups, 0 evictions
+    cyclic scan twice the cache size: hit rate 0.0000, 3900 evictions
+  hit rate shape                                 ok
+  eviction is per-shard                          ok
+  tiny budget is floored                         ok
+    8 threads over 16 shards under eviction: 10430 hits, 0 bad values, 128146 evictions, 121243/122880 bytes
+  concurrent eviction stays consistent           ok
+lru: all checks passed
 == build/bin/test_protocol
 protocol tests
   resp array                                     ok
@@ -31,6 +49,9 @@ server tests (poller=kqueue)
   concurrent clients                             ok
   connection churn                               ok
   connections spread across loops                ok
+    wrote 4000 keys against a 49920 byte budget: 164 resident, 3836 evicted, 49856 bytes used
+  evicts under memory budget                     ok
+  rejects oversized value                        ok
   info reports backend                           ok
 server: all checks passed
 == build/bin/test_shard
@@ -49,7 +70,7 @@ shard tests
   hash table grows and keeps everything          ok
   collision chains                               ok
   concurrent disjoint keys                       ok
-    160679 concurrent reads on contended keys, 0 corrupt
+    160678 concurrent reads on contended keys, 0 corrupt
   concurrent same keys never corrupt             ok
   concurrent insert/erase/get                    ok
   single shard under contention                  ok

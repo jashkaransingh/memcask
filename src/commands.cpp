@@ -51,7 +51,12 @@ CommandOutcome ExecuteCommand(const Request& req, const ServerContext& ctx,
       WrongArity(out, cmd);
       return CommandOutcome::kContinue;
     }
-    ctx.store->Set(req[1], req[2]);
+    if (!ctx.store->Set(req[1], req[2])) {
+      // The entry could not fit even in an empty shard, so accepting it would
+      // mean evicting the shard and then evicting the entry itself.
+      ReplyError(out, "ERR value too large for the per-shard memory budget");
+      return CommandOutcome::kContinue;
+    }
     ReplySimple(out, "OK");
     return CommandOutcome::kContinue;
   }
@@ -100,12 +105,24 @@ CommandOutcome ExecuteCommand(const Request& req, const ServerContext& ctx,
   }
 
   if (EqualsIgnoreCase(cmd, "INFO")) {
+    size_t budget = ctx.store->EffectiveBudget();
+    char budget_text[32];
+    if (budget == kUnboundedBudget) {
+      std::snprintf(budget_text, sizeof(budget_text), "unbounded");
+    } else {
+      std::snprintf(budget_text, sizeof(budget_text), "%zu", budget);
+    }
     char body[512];
-    int n = std::snprintf(body, sizeof(body),
-                          "poller:%s\r\nthreads:%d\r\nshards:%zu\r\n"
-                          "keys:%zu\r\n",
-                          ctx.backend, ctx.threads, ctx.store->ShardCount(),
-                          ctx.store->Size());
+    int n = std::snprintf(
+        body, sizeof(body),
+        "poller:%s\r\nthreads:%d\r\nshards:%zu\r\nkeys:%zu\r\n"
+        "bytes_used:%zu\r\nbytes_budget:%s\r\nevictions:%llu\r\n"
+        "keyspace_hits:%llu\r\nkeyspace_misses:%llu\r\n",
+        ctx.backend, ctx.threads, ctx.store->ShardCount(), ctx.store->Size(),
+        ctx.store->BytesUsed(), budget_text,
+        static_cast<unsigned long long>(ctx.store->Evictions()),
+        static_cast<unsigned long long>(ctx.store->Hits()),
+        static_cast<unsigned long long>(ctx.store->Misses()));
     ReplyBulk(out, std::string_view(body, static_cast<size_t>(n)));
     return CommandOutcome::kContinue;
   }

@@ -24,6 +24,11 @@ class HashTable {
  public:
   struct Entry {
     Entry* hash_next = nullptr;
+    // Recency links, owned by the LruCache that wraps this table. Keeping
+    // them in the entry is what makes a touch or an eviction O(1): the map
+    // lookup already produced the node the list has to splice.
+    Entry* lru_prev = nullptr;
+    Entry* lru_next = nullptr;
     uint64_t hash = 0;
     std::string key;
     std::string value;

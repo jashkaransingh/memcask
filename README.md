@@ -22,13 +22,13 @@ hit rate, and what you give up when replication goes asynchronous.
 | RESP2 wire protocol: `GET` `SET` `DEL` `EXISTS` `PING` `DBSIZE` `INFO` `QUIT` | Working |
 | Per-connection read/write buffering and write backpressure | Working |
 | Lock-striped sharded map with per-shard mutex | Working |
-| Per-shard LRU eviction | Stub, see [`include/lru_cache.h`](include/lru_cache.h) |
+| Per-shard LRU eviction with a byte budget | Working |
 | Async op-log replication | Stub, see [`include/replication.h`](include/replication.h) |
 | Benchmarks | Not started |
 
-Stored entries are not yet bounded: without eviction the store grows until the
-process runs out of memory. That is the next piece of work. Nothing in this
-README claims a throughput number yet, because nothing has been measured yet.
+Nothing in this README claims a throughput number yet, because nothing has
+been measured yet. Every other number below comes from a committed test
+transcript under [`results/`](results/).
 
 ---
 
@@ -55,6 +55,25 @@ Options:
 --backlog N   listen backlog (default 1024)
 --shards N    storage stripes, rounded up to a power of two
               (default: 4 per hardware thread)
+--memory SIZE total store budget, split evenly across shards; accepts
+              k/m/g suffixes, 0 disables eviction (default 256m)
+```
+
+`INFO` reports the live state of all of this. This is a real reply, captured
+by [`scripts/info-sample.sh`](scripts/info-sample.sh) into
+[`results/info-sample.txt`](results/info-sample.txt) after 6,000 `SET`s of a
+64 byte value followed by 4,000 `GET`s against a 1 MiB budget:
+
+```
+poller:kqueue
+threads:4
+shards:32
+keys:5915
+bytes_used:998638
+bytes_budget:1048576
+evictions:85
+keyspace_hits:3915
+keyspace_misses:85
 ```
 
 The server speaks a subset of RESP2, so `redis-cli` works against it, and so
@@ -161,12 +180,40 @@ contention is roughly a 1/N event for a well-distributed hash.
 * Values are copied out under the shard lock. Returning a pointer would be a
   use-after-free the moment another thread overwrote or evicted the entry.
 
-### 3. Per-shard LRU eviction (not yet implemented)
+### 3. Per-shard LRU eviction
 
-Memory has to be bounded, and LRU is the sane default for cache workloads. Each
-shard keeps its own LRU list and its own slice of the memory budget; a single
-global LRU list would put a global write lock on the read path and undo the
-sharding above. Details: [`include/lru_cache.h`](include/lru_cache.h).
+An in-memory store with no eviction policy is a memory leak with a network
+interface. Memory has to be bounded, and LRU is the sane default for cache
+workloads: recency predicts reuse reasonably well and the bookkeeping is O(1).
+
+The design point that matters is that eviction is **per-shard**
+([`include/lru_cache.h`](include/lru_cache.h)). A single global LRU list would
+defeat the sharding entirely: every GET is an access, every access reorders the
+list, so every read would take a global write lock. That is strictly worse than
+the one-big-mutex design the sharding exists to escape. Instead each shard owns
+its own list and its own slice of the budget, and the list is only ever touched
+by a thread already holding that shard's mutex. Eviction adds no
+synchronization at all; it rides along on a lock that was being taken anyway.
+
+The trade is that eviction decisions are locally optimal rather than globally
+optimal: a key that is globally coldest may survive because its shard happens
+to be under budget, while a slightly warmer key elsewhere is evicted.
+
+* Recency links live **inside** the table entry. The map lookup already
+  produced the node the list has to splice, so a touch or an eviction never
+  needs a second lookup.
+* The budget is in bytes, not entries, because a store holding 10 KB values
+  behaves nothing like one holding 10 B values. Each entry is charged its key
+  and value bytes plus a fixed structural cost, deliberately a slightly
+  pessimistic one, since the failure mode of underestimating is an unbounded
+  process.
+* A value too large to fit in an empty shard is refused rather than stored:
+  accepting it would mean evicting the whole shard and then evicting the entry
+  itself. `SET` answers with an error and the cache is left untouched.
+* Reads take the shard's exclusive lock, because a read is a writer to the
+  recency list. That is also why `std::shared_mutex` is less attractive here
+  than it looks, and why CLOCK or sampled-LRU, which let reads stay genuinely
+  read-only, are worth measuring later.
 
 ### 4. Asynchronous op-log replication (not yet implemented)
 
@@ -204,12 +251,31 @@ values so that any spliced write would be detectable, and eight threads mixing
 insert, erase and get on the same keys where a value must be either absent or
 exactly the one its key determines.
 
+`tests/test_lru.cpp` covers eviction. Ordering is checked directly against the
+MRU-to-LRU key list after reads, overwrites and erases. Byte accounting is
+checked against the exact charge for each entry. Across 200,000 random
+operations against a 64 KiB budget, the budget is verified after every single
+operation rather than only at the end: 0 operations exceeded it. The eviction
+counter is checked to equal inserts minus residents exactly. Two workloads pin
+down the policy's shape: a working set that fits is served at a 0.9500 hit rate
+over 4,000 lookups with 0 evictions, which is exactly the one cold pass out of
+twenty, while a cyclic scan over twice the cache size produces a 0.0000 hit
+rate, the classic case where LRU evicts precisely the entry needed next. That
+eviction is per-shard is tested by overwhelming one shard and confirming
+another shard's entries, byte count and eviction count are all untouched.
+Finally, eight threads run against a budget small enough to force constant
+eviction, after which the doubly-linked list is walked forwards and backwards
+and reconciled against the map on every shard.
+
 `tests/test_server.cpp` drives a real server over real sockets: commands split
 one byte at a time, 500 pipelined commands in a single write, a 4 MB value
 round-tripped through the partial-write path, 16 MB of replies queued against a
 4 MB high-water mark to exercise backpressure, protocol errors closing the
 connection, 64 concurrent clients on disjoint keyspaces checking for cross-talk,
-and 300 rounds of connection churn.
+and 300 rounds of connection churn. It also drives eviction end to end over a
+socket: 4,000 keys written against a budget sized for far fewer leave 164
+resident and 3,836 evicted, with the most recently written key still present
+and the first one gone.
 
 Committed transcripts under [`results/`](results/):
 
@@ -257,7 +323,7 @@ scripts/linux.sh 'make -j6 check'
       round-robin handoff.
 - [x] Lock-striped sharding: power-of-two shard count, cache-line-aligned
       stripes, a hash with real avalanche.
-- [ ] Per-shard LRU eviction: byte-based budgets, intrusive list nodes, O(1)
+- [x] Per-shard LRU eviction: byte-based budgets, intrusive list nodes, O(1)
       touch and evict.
 - [ ] Async replication: op-log, replica sessions, batching, acks, and a
       full-resync path for followers that fall too far behind.

@@ -21,7 +21,10 @@ namespace {
 
 // Starts a server on an ephemeral port and shuts it down on destruction.
 struct Fixture {
-  explicit Fixture(int threads = 4) {
+  // A zero memory budget means no eviction, which is what most of these
+  // tests want: they are checking the event loop, not the cache policy.
+  explicit Fixture(int threads = 4, size_t shards = 16, size_t memory = 0)
+      : store(shards, memory) {
     opts.port = 0;
     opts.threads = threads;
     server = std::make_unique<Server>(opts, &store);
@@ -35,7 +38,7 @@ struct Fixture {
   uint16_t port() const { return server->port(); }
 
   ServerOptions opts;
-  ShardedMap store{16};
+  ShardedMap store;
   std::unique_ptr<Server> server;
   bool started = false;
 };
@@ -286,14 +289,76 @@ void TestConnectionsSpreadAcrossLoops() {
   CHECK_EQ(s.current_connections, static_cast<uint64_t>(kClients));
 }
 
+// A budget far smaller than the data written must bound the key count and
+// report the evictions it performed, end to end over a socket.
+void TestServerEvictsUnderMemoryBudget() {
+  const size_t kShards = 4;
+  const size_t kPerShard = 40 * (kEntryOverhead + 16 + 200);
+  Fixture f(2, kShards, kPerShard * kShards);
+  Client c;
+  CHECK(c.Connect(f.port()));
+
+  const int kKeys = 4000;
+  std::string value(200, 'v');
+  int failures = 0;
+  for (int i = 0; i < kKeys; ++i) {
+    if (c.Command({"SET", "cap:" + std::to_string(i), value}) != "+OK") {
+      ++failures;
+    }
+  }
+  CHECK_EQ(failures, 0);
+
+  size_t keys = f.store.Size();
+  std::fprintf(stderr,
+               "    wrote %d keys against a %zu byte budget: %zu resident, "
+               "%llu evicted, %zu bytes used\n",
+               kKeys, kPerShard * kShards, keys,
+               static_cast<unsigned long long>(f.store.Evictions()),
+               f.store.BytesUsed());
+  CHECK(keys < static_cast<size_t>(kKeys));
+  CHECK(keys > 0);
+  CHECK(f.store.BytesUsed() <= f.store.EffectiveBudget());
+  CHECK_EQ(f.store.Evictions(), static_cast<uint64_t>(kKeys) - keys);
+  CHECK(f.store.CheckInvariants());
+
+  // The most recently written key survived; the very first one did not.
+  CHECK_EQ(c.Command({"GET", "cap:" + std::to_string(kKeys - 1)}),
+           "$" + value);
+  CHECK_EQ(c.Command({"GET", "cap:0"}), std::string("$-1"));
+
+  std::string info = c.Command({"INFO"});
+  CHECK(info.find("evictions:") != std::string::npos);
+  CHECK(info.find("bytes_used:") != std::string::npos);
+  CHECK(info.find("evictions:0\r\n") == std::string::npos);
+}
+
+// A value too large for a shard's budget is refused with an error, and the
+// connection keeps working.
+void TestServerRejectsOversizedValue() {
+  const size_t kShards = 4;
+  const size_t kPerShard = 64 * 1024;
+  Fixture f(1, kShards, kPerShard * kShards);
+  Client c;
+  CHECK(c.Connect(f.port()));
+
+  std::string too_big(kPerShard + 1, 'x');
+  std::string r = c.Command({"SET", "huge", too_big});
+  CHECK(r.rfind("-ERR value too large", 0) == 0);
+  CHECK_EQ(c.Command({"GET", "huge"}), std::string("$-1"));
+  CHECK_EQ(c.Command({"SET", "small", "ok"}), std::string("+OK"));
+  CHECK_EQ(c.Command({"GET", "small"}), std::string("$ok"));
+}
+
 void TestInfoReportsBackend() {
-  Fixture f(3);
+  Fixture f(3, 32);
   Client c;
   CHECK(c.Connect(f.port()));
   std::string info = c.Command({"INFO"});
   CHECK(info.find(std::string("poller:") + Poller::BackendName()) !=
         std::string::npos);
   CHECK(info.find("threads:3") != std::string::npos);
+  CHECK(info.find("shards:32") != std::string::npos);
+  CHECK(info.find("bytes_budget:unbounded") != std::string::npos);
 }
 
 }  // namespace
@@ -316,6 +381,9 @@ int main() {
   test::RunTest("connection churn", TestConnectionChurn);
   test::RunTest("connections spread across loops",
                 TestConnectionsSpreadAcrossLoops);
+  test::RunTest("evicts under memory budget",
+                TestServerEvictsUnderMemoryBudget);
+  test::RunTest("rejects oversized value", TestServerRejectsOversizedValue);
   test::RunTest("info reports backend", TestInfoReportsBackend);
   return test::TestMain("server");
 }

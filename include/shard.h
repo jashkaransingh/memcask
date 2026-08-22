@@ -39,6 +39,10 @@
 //     be a use-after-free the moment another thread overwrote or evicted the
 //     entry.
 //
+//   * Eviction is per-shard. Each shard owns an LruCache holding its slice of
+//     the memory budget, so eviction runs under the shard lock already held
+//     and never needs a global view. See lru_cache.h.
+//
 //   * Lock type is std::mutex. A shared_mutex is worth measuring for
 //     read-heavy workloads, but reader-writer locks cost more per acquire and
 //     LRU eviction makes even GET a writer, so it is a benchmark decision
@@ -54,14 +58,21 @@
 
 #include "hash.h"
 #include "hash_table.h"
+#include "lru_cache.h"
 
 namespace memcask {
 
 class ShardedMap {
  public:
-  // `shard_count` is rounded up to a power of two. Zero selects the default,
-  // four stripes per hardware thread.
-  explicit ShardedMap(size_t shard_count = 0) {
+  // Smallest budget a shard is given, regardless of how the total divides.
+  // A shard below this could not hold enough entries to behave like a cache
+  // at all, and the resulting store would reject almost every write.
+  static constexpr size_t kMinShardBudget = 8 * kEntryOverhead;
+
+  // `shard_count` is rounded up to a power of two; zero selects the default
+  // of four stripes per hardware thread. `total_bytes` is split evenly across
+  // the shards; zero means unbounded, with no eviction at all.
+  explicit ShardedMap(size_t shard_count = 0, size_t total_bytes = 0) {
     if (shard_count == 0) {
       unsigned hw = std::thread::hardware_concurrency();
       shard_count = (hw > 0 ? hw : 4) * 4;
@@ -73,35 +84,44 @@ class ShardedMap {
       ++shard_bits_;
     }
     shards_ = std::vector<Shard>(n);
+
+    if (total_bytes == 0) {
+      shard_budget_ = kUnboundedBudget;
+    } else {
+      shard_budget_ = total_bytes / n;
+      if (shard_budget_ < kMinShardBudget) shard_budget_ = kMinShardBudget;
+      for (Shard& s : shards_) s.cache.SetBudget(shard_budget_);
+    }
   }
 
   ShardedMap(const ShardedMap&) = delete;
   ShardedMap& operator=(const ShardedMap&) = delete;
 
+  // Reading marks the entry most recently used, so a GET is a writer to the
+  // shard's recency list. That is why the shard takes an exclusive lock even
+  // on the read path.
   bool Get(std::string_view key, std::string* out) {
     uint64_t h = HashKey(key);
     Shard& s = shards_[IndexFromHash(h)];
     std::lock_guard<std::mutex> lock(s.mu);
-    HashTable::Entry* e = s.table.Find(key, h);
-    if (e == nullptr) return false;
-    out->assign(e->value);
-    return true;
+    return s.cache.Get(key, h, out);
   }
 
-  void Set(std::string_view key, std::string_view value) {
+  // Returns false, changing nothing, when the entry could not fit in an empty
+  // shard. Storing it would mean evicting the whole shard and then evicting
+  // the entry itself.
+  bool Set(std::string_view key, std::string_view value) {
     uint64_t h = HashKey(key);
     Shard& s = shards_[IndexFromHash(h)];
     std::lock_guard<std::mutex> lock(s.mu);
-    bool inserted = false;
-    HashTable::Entry* e = s.table.FindOrInsert(key, h, &inserted);
-    e->value.assign(value.data(), value.size());
+    return s.cache.Put(key, h, value);
   }
 
   bool Erase(std::string_view key) {
     uint64_t h = HashKey(key);
     Shard& s = shards_[IndexFromHash(h)];
     std::lock_guard<std::mutex> lock(s.mu);
-    return s.table.Erase(key, h);
+    return s.cache.Erase(key, h);
   }
 
   // Sums the shards one lock at a time, so the result is a running total
@@ -111,15 +131,60 @@ class ShardedMap {
     size_t total = 0;
     for (const Shard& s : shards_) {
       std::lock_guard<std::mutex> lock(s.mu);
-      total += s.table.size();
+      total += s.cache.Size();
     }
     return total;
+  }
+
+  size_t BytesUsed() const {
+    size_t total = 0;
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      total += s.cache.BytesUsed();
+    }
+    return total;
+  }
+
+  uint64_t Evictions() const {
+    uint64_t total = 0;
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      total += s.cache.Evictions();
+    }
+    return total;
+  }
+
+  uint64_t Hits() const {
+    uint64_t total = 0;
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      total += s.cache.Hits();
+    }
+    return total;
+  }
+
+  uint64_t Misses() const {
+    uint64_t total = 0;
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      total += s.cache.Misses();
+    }
+    return total;
+  }
+
+  // Per-shard budget, and the effective total it adds up to. The effective
+  // total can exceed the requested total when the request divides into
+  // per-shard budgets below kMinShardBudget.
+  size_t ShardBudget() const { return shard_budget_; }
+  size_t EffectiveBudget() const {
+    if (shard_budget_ == kUnboundedBudget) return kUnboundedBudget;
+    return shard_budget_ * shards_.size();
   }
 
   void Clear() {
     for (Shard& s : shards_) {
       std::lock_guard<std::mutex> lock(s.mu);
-      s.table.Clear();
+      s.cache.Clear();
     }
   }
 
@@ -134,19 +199,35 @@ class ShardedMap {
   size_t ShardSize(size_t i) const {
     const Shard& s = shards_[i];
     std::lock_guard<std::mutex> lock(s.mu);
-    return s.table.size();
+    return s.cache.Size();
+  }
+
+  size_t ShardBytesUsed(size_t i) const {
+    const Shard& s = shards_[i];
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.cache.BytesUsed();
   }
 
   size_t ShardLongestChain(size_t i) const {
     const Shard& s = shards_[i];
     std::lock_guard<std::mutex> lock(s.mu);
-    return s.table.LongestChain();
+    return s.cache.LongestChain();
+  }
+
+  // Runs the LRU list consistency check on every shard. Tests use this after
+  // concurrent workloads to confirm no splice was lost.
+  bool CheckInvariants() const {
+    for (const Shard& s : shards_) {
+      std::lock_guard<std::mutex> lock(s.mu);
+      if (!s.cache.CheckInvariants()) return false;
+    }
+    return true;
   }
 
  private:
   struct alignas(64) Shard {
     mutable std::mutex mu;
-    HashTable table;
+    LruCache cache;
   };
 
   size_t IndexFromHash(uint64_t h) const {
@@ -157,6 +238,7 @@ class ShardedMap {
 
   std::vector<Shard> shards_;
   unsigned shard_bits_ = 0;
+  size_t shard_budget_ = kUnboundedBudget;
 };
 
 }  // namespace memcask
