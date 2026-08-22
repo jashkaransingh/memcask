@@ -1,4 +1,4 @@
-date:     2026-08-22T14:42:28Z
+date:     2026-08-22T18:35:59Z
 host:     Linux 6.8.0-117-generic aarch64
 compiler: c++ (Debian 12.2.0-14+deb12u1) 12.2.0
 backend:  epoll
@@ -19,7 +19,7 @@ lru tests
   hit rate shape                                 ok
   eviction is per-shard                          ok
   tiny budget is floored                         ok
-    8 threads over 16 shards under eviction: 10154 hits, 0 bad values, 128428 evictions, 126346/131072 bytes
+    8 threads over 16 shards under eviction: 10112 hits, 0 bad values, 128368 evictions, 126350/131072 bytes
   concurrent eviction stays consistent           ok
 lru: all checks passed
 == build/bin/test_protocol
@@ -90,7 +90,7 @@ shard tests
   hash table grows and keeps everything          ok
   collision chains                               ok
   concurrent disjoint keys                       ok
-    160682 concurrent reads on contended keys, 0 corrupt
+    160685 concurrent reads on contended keys, 0 corrupt
   concurrent same keys never corrupt             ok
   concurrent insert/erase/get                    ok
   single shard under contention                  ok

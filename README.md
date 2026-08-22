@@ -2,14 +2,20 @@
 
 A multithreaded in-memory key-value store in C++17: a non-blocking,
 edge-triggered event loop over a fixed thread pool, speaking a RESP2 subset,
-with lock-striped sharding, per-shard LRU eviction and asynchronous
-replication planned on top of it.
+on top of a lock-striped sharded map with per-shard LRU eviction and
+asynchronous op-log replication.
 
 MemCask is a systems-programming project built around the concurrency and I/O
 problems that sit underneath a real cache server: how to multiplex thousands of
 connections on a handful of threads, how to keep a shared hash map from
 collapsing into a single contended mutex, how to bound memory without tanking
 hit rate, and what you give up when replication goes asynchronous.
+
+On a 6-vCPU Linux VM that is also running the load generator, it sustains
+572,096 ops/sec at 256 concurrent connections and 464,272 ops/sec at 10,000,
+with no errors and no dropped connections. Lock striping is worth 3.97x once
+the workload is dense enough to contend for the lock. All of that is measured
+rather than asserted: see [Measured performance](#measured-performance).
 
 ---
 
@@ -24,11 +30,10 @@ hit rate, and what you give up when replication goes asynchronous.
 | Lock-striped sharded map with per-shard mutex | Working |
 | Per-shard LRU eviction with a byte budget | Working |
 | Async op-log replication with full resync and live tail | Working |
-| Benchmarks | Not started |
+| Load-test harness and measured results | Working |
 
-Nothing in this README claims a throughput number yet, because nothing has
-been measured yet. Every other number below comes from a committed test
-transcript under [`results/`](results/).
+Every number in this README comes from a committed transcript under
+[`results/`](results/), produced by a script in [`scripts/`](scripts/).
 
 ---
 
@@ -41,7 +46,8 @@ make -j            # builds build/bin/memcask
 ./build/bin/memcask
 ```
 
-CMake 3.16+ builds the same sources, including the tests as CTest cases:
+CMake 3.16+ builds the same sources, including the load generator and the
+tests as CTest cases:
 
 ```bash
 cmake -S . -B build-cmake && cmake --build build-cmake -j && ctest --test-dir build-cmake
@@ -282,6 +288,28 @@ automatic promotion needs consensus to avoid split-brain.
 
 ---
 
+## Repository layout
+
+```
+include/poller.h        edge-triggered readiness: epoll and kqueue backends
+include/net.h           sockets, non-blocking helpers, cross-thread wakeup
+include/buffer.h        read/write buffer with independent cursors
+include/protocol.h      RESP2 request parsing and reply encoding
+include/commands.h      command dispatch, independent of any socket
+include/server.h        event loops, connection state, acceptor, thread pool
+include/hash.h          64-bit string hash with measured avalanche
+include/hash_table.h    chained table, string_view lookups, stable nodes
+include/lru_cache.h     per-shard LRU with a byte budget
+include/shard.h         lock-striped map tying the three together
+include/oplog.h         per-shard bounded operation log
+include/replication.h   replica sessions, replica client, manager
+bench/loadgen.cpp       event-driven closed-loop load generator
+scripts/                test, benchmark and demo drivers
+results/                committed output of every script above
+```
+
+---
+
 ## Tests
 
 ```bash
@@ -396,6 +424,171 @@ tested from a macOS working copy:
 scripts/linux.sh 'make -j6 check'
 ```
 
+
+---
+
+## Measured performance
+
+Every figure here comes from [`scripts/bench.sh`](scripts/bench.sh), which
+starts a server, runs the load generator against it, and writes both a
+readable report and a CSV of every run into [`results/`](results/):
+
+| Platform | Report | CSV |
+| --- | --- | --- |
+| Linux, epoll | [`results/bench-linux-epoll.txt`](results/bench-linux-epoll.txt) | [`results/bench-linux-epoll.csv`](results/bench-linux-epoll.csv) |
+| macOS, kqueue | [`results/bench-darwin-kqueue.txt`](results/bench-darwin-kqueue.txt) | [`results/bench-darwin-kqueue.csv`](results/bench-darwin-kqueue.csv) |
+
+**What was measured, and on what.** Linux runs in a Debian bookworm container
+on a Colima VM with 6 virtual CPUs; macOS runs natively on an Apple M1 Pro
+with 8 logical cores. Both are the same physical laptop. The load generator
+runs on that same machine, over loopback, and competes with the server for the
+same cores, so half the cores go to each. These are single-box numbers, not
+network benchmarks, and they are a floor rather than a ceiling: a real
+deployment would not be sharing a CPU with its own clients.
+
+Each run discards 3 seconds of warmup and then measures for 10 seconds. The
+load is closed-loop: every connection keeps a fixed number of requests
+outstanding and issues the next only when a reply arrives, so throughput is
+what the server sustained at that concurrency and the latencies are service
+times under that concurrency. Values are 64 bytes over a 100,000-key keyspace,
+10% writes unless stated. Every run below completed with zero errors and zero
+dropped connections.
+
+### Throughput against connection count
+
+Server: 3 threads, 12 shards on Linux; 4 threads, 16 shards on macOS. One
+request outstanding per connection, so each operation costs a full round trip.
+
+| Connections | Linux, epoll | p50 | p99 | macOS, kqueue | p50 | p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21,593 ops/s | 45 us | 71 us | 47,310 ops/s | 21 us | 37 us |
+| 8 | 118,712 | 66 us | 131 us | 115,964 | 65 us | 130 us |
+| 32 | 530,637 | 55 us | 132 us | 149,680 | 210 us | 315 us |
+| 64 | 557,858 | 109 us | 194 us | 153,851 | 410 us | 581 us |
+| 256 | **572,096** | 443 us | 612 us | 155,968 | 1.6 ms | 2.0 ms |
+| 1,024 | 556,677 | 1.8 ms | 2.5 ms | **157,022** | 6.5 ms | 10.6 ms |
+| 4,096 | 493,560 | 8.2 ms | 10.8 ms | 147,801 | 27.4 ms | 42.2 ms |
+| 8,192 | 470,986 | 17.4 ms | 20.2 ms | 85,406 | 41.2 ms | 649.9 ms |
+| 10,000 | 464,272 | 21.4 ms | 27.5 ms | 74,493 | 47.3 ms | 939.5 ms |
+
+Linux peaks at 572,096 ops/sec around 256 connections and still sustains
+464,272 ops/sec at 10,000 concurrent connections, a 19% decline across a
+39-fold increase in concurrency. Throughput flattens once the CPUs are
+saturated and latency then grows roughly linearly with concurrency, which is
+what a closed-loop system at its throughput ceiling looks like.
+
+macOS is a different story and worth stating plainly: throughput pins at
+roughly 155,000 ops/sec and does not move for any number of connections,
+server threads, or shards. That ceiling is not the store. The pipelining
+results below reach 3.0 million ops/sec on the same machine, so what is capped
+at ~155,000 is round trips per second on macOS loopback, not operations.
+
+### The thread pool
+
+256 connections, everything else fixed.
+
+| Server threads | Linux, epoll | macOS, kqueue |
+| ---: | ---: | ---: |
+| 1 | 251,198 ops/s | 119,900 ops/s |
+| 2 | 370,668 | 170,839 |
+| 4 | 541,426 | 154,113 |
+| 8 | 526,589 | 148,070 |
+
+On Linux, going from one event loop to four is a 2.16x gain on a 6-vCPU box
+that is also running the load generator; the eighth thread is past the point
+where more loops help, since there are no spare cores left to run them.
+
+### Does the lock striping actually do anything?
+
+At one request per connection, barely:
+
+| Shards | Linux ops/s | macOS ops/s |
+| ---: | ---: | ---: |
+| 1 | 473,141 | 154,316 |
+| 32 | 576,096 | 155,094 |
+| 128 | 578,378 | 153,914 |
+
+That is 22% on Linux and nothing at all on macOS, which looks like a poor
+return for the whole design. It is not, and the reason is visible in the
+numbers above: at one outstanding request the cost of an operation is
+dominated by the syscalls and wakeups around it, and the shard mutex is held
+for a vanishing fraction of that. The lock is not the bottleneck because
+nothing is contending hard enough to make it one.
+
+Pipelining removes the per-operation syscall overhead and lets the store
+itself become the bottleneck. Re-running the same sweep with 64 connections,
+32 requests outstanding each, and 100% writes so every operation takes the
+shard lock exclusively and appends under it:
+
+| Shards | Linux ops/s | vs. 1 shard | macOS ops/s | vs. 1 shard |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,348,384 | 1.00x | 1,254,492 | 1.00x |
+| 2 | 1,864,071 | 1.38x | 1,628,634 | 1.30x |
+| 4 | 2,524,848 | 1.87x | 1,881,783 | 1.50x |
+| 8 | 3,217,969 | 2.39x | 2,416,700 | 1.93x |
+| 16 | 3,881,518 | 2.88x | 2,756,538 | 2.20x |
+| 32 | 4,465,025 | 3.31x | 2,918,045 | 2.33x |
+| 64 | 5,135,221 | 3.81x | 2,933,156 | 2.34x |
+| 128 | **5,356,449** | **3.97x** | **2,940,037** | **2.34x** |
+
+Nearly a 4x gain on Linux from striping alone, with p50 latency falling from
+1,494 us to 380 us over the same range. That is the design paying off, and it
+only becomes visible once the workload is dense enough to contend for the
+lock. Returns flatten past 32 shards on macOS and past 64 on Linux, which is
+about what four stripes per hardware thread predicts.
+
+### Pipelining
+
+64 connections, varying the number of requests outstanding per connection.
+
+| Depth | Linux ops/s | Linux p50 | macOS ops/s | macOS p50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 567,736 | 108 us | 153,173 | 413 us |
+| 4 | 1,649,729 | 156 us | 610,411 | 411 us |
+| 16 | 3,040,115 | 328 us | 2,127,336 | 450 us |
+| 64 | 3,765,446 | 1,066 us | 3,008,024 | 1,336 us |
+
+6.6x on Linux and 19.6x on macOS, bought entirely by amortizing syscalls.
+The macOS multiple is larger precisely because its per-round-trip cost was so
+much higher to begin with.
+
+### What replication costs the primary
+
+256 connections, with and without one attached follower. Replication only
+records writes, so a read-heavy mix says nothing about it; both mixes are
+shown.
+
+| Workload | No replica | One replica | Change |
+| --- | ---: | ---: | ---: |
+| Linux, 10% writes | 569,449 ops/s | 572,452 ops/s | +0.5% |
+| Linux, 100% writes | 555,941 ops/s | 505,010 ops/s | **-9.2%** |
+| macOS, 10% writes | 155,136 ops/s | 156,023 ops/s | +0.6% |
+| macOS, 100% writes | 147,708 ops/s | 150,287 ops/s | +1.7% |
+
+At 10% writes the cost is inside the run-to-run noise, which is what the
+reference-counted design predicts: nothing is recorded until a replica
+attaches, and only mutations are recorded once one has. At 100% writes on
+Linux the primary gives up 9.2% of its throughput to build the op-log entries
+and to the session thread reading them. The macOS numbers move by less than
+2% in the other direction, which is noise against a ceiling set by syscall
+rate rather than by the store.
+
+### Running the harness
+
+```bash
+scripts/bench.sh                    # every sweep
+scripts/bench.sh connections        # just one
+DURATION=30 scripts/bench.sh all    # longer measurement windows
+
+./build/bin/loadgen --port 7379 --connections 256 --threads 4 --depth 1 \
+  --duration 10 --warmup 3
+```
+
+The load generator is itself event-driven, using the same edge-triggered
+`Poller` as the server. A thread-per-connection client would stop being able
+to saturate the server long before the server stopped scaling, and would then
+be measuring itself.
+
 ---
 
 ## Roadmap
@@ -412,12 +605,20 @@ scripts/linux.sh 'make -j6 check'
       touch and evict.
 - [x] Async replication: op-log, replica sessions, batching, acks, and a
       full-resync path for followers that fall too far behind.
-- [ ] Benchmarking: sustained throughput against connection count and thread
-      count, measured on the machine at hand.
+- [x] Benchmarking: sustained throughput against connection count, thread
+      count, shard count, pipeline depth and replication, measured on the
+      machine at hand.
 
 Stretch: TTL/expiry, `SO_REUSEPORT` sharded accept as an alternative to the
 acceptor thread, `shared_mutex` and CLOCK variants measured against plain LRU,
 an AOF or snapshot persistence path.
+
+The clearest remaining wins are visible in the measurements above. At one
+request per connection the server spends most of its time in syscalls, so
+`recvmmsg`-style batching or io_uring is where the next large gain is, not in
+the data structures. And the benchmark is currently limited by sharing a
+laptop with its own load generator; running the two on separate machines is
+the honest next step for any larger claim.
 
 ---
 

@@ -29,6 +29,10 @@ add_executable(memcask src/main.cpp)
 target_link_libraries(memcask PRIVATE memcask_core)
 target_compile_options(memcask PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(loadgen bench/loadgen.cpp)
+target_link_libraries(loadgen PRIVATE memcask_core)
+target_compile_options(loadgen PRIVATE -Wall -Wextra -Wpedantic)
+
 enable_testing()
 
 file(GLOB MEMCASK_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp)

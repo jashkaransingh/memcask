@@ -1,0 +1,72 @@
+date:          2026-08-22T15:08:27Z
+host:          Darwin 25.6.0 arm64
+compiler:      Apple clang version 17.0.0 (clang-1700.6.4.2)
+backend:       kqueue
+logical cpus:  8
+server:        --threads 4 --shards 16 --memory 512m --backlog 4096
+load:          --threads 4 --value-size 64 --keyspace 100000 --set-percent 10
+timing:        3s warmup discarded, 10s measured
+note:          the load generator runs on this same machine over loopback
+               and competes with the server for the same cores.
+
+== connection sweep (server threads=4 shards=16)
+  connections conns=1              47310 ops/s  p50    21.0us  p99     37.0us  err 0 drop 0
+  connections conns=2              58329 ops/s  p50    34.0us  p99     63.0us  err 0 drop 0
+  connections conns=4              84817 ops/s  p50    45.0us  p99     91.0us  err 0 drop 0
+  connections conns=8             115964 ops/s  p50    65.0us  p99    130.0us  err 0 drop 0
+  connections conns=16            140394 ops/s  p50   111.0us  p99    189.0us  err 0 drop 0
+  connections conns=32            149680 ops/s  p50   210.0us  p99    315.0us  err 0 drop 0
+  connections conns=64            153851 ops/s  p50   410.0us  p99    581.0us  err 0 drop 0
+  connections conns=128           154805 ops/s  p50   818.0us  p99   1091.0us  err 0 drop 0
+  connections conns=256           155968 ops/s  p50  1635.0us  p99   2036.0us  err 0 drop 0
+  connections conns=512           153774 ops/s  p50  3328.0us  p99   3866.0us  err 0 drop 0
+  connections conns=1024          157022 ops/s  p50  6484.0us  p99  10600.0us  err 0 drop 0
+  connections conns=2048          155110 ops/s  p50 13100.0us  p99  18100.0us  err 0 drop 0
+  connections conns=4096          147801 ops/s  p50 27400.0us  p99  42200.0us  err 0 drop 0
+  connections conns=8192           85406 ops/s  p50 41200.0us  p99 649900.0us  err 0 drop 0
+  connections conns=10000          74493 ops/s  p50 47300.0us  p99 939500.0us  err 0 drop 0
+
+== server thread sweep (connections=256 shards=16)
+  server_threads=1 conns=256      119900 ops/s  p50  2148.0us  p99   2354.0us  err 0 drop 0
+  server_threads=2 conns=256      170839 ops/s  p50  1495.0us  p99   1683.0us  err 0 drop 0
+  server_threads=4 conns=256      154113 ops/s  p50  1654.0us  p99   2028.0us  err 0 drop 0
+  server_threads=8 conns=256      148070 ops/s  p50  1738.0us  p99   2037.0us  err 0 drop 0
+
+== shard sweep (connections=256 server threads=4)
+  shards=1 conns=256              154316 ops/s  p50  1648.0us  p99   2068.0us  err 0 drop 0
+  shards=2 conns=256              154063 ops/s  p50  1654.0us  p99   1987.0us  err 0 drop 0
+  shards=4 conns=256              148600 ops/s  p50  1663.0us  p99   4143.0us  err 0 drop 0
+  shards=8 conns=256              154284 ops/s  p50  1650.0us  p99   2289.0us  err 0 drop 0
+  shards=16 conns=256             154339 ops/s  p50  1653.0us  p99   1920.0us  err 0 drop 0
+  shards=32 conns=256             155094 ops/s  p50  1639.0us  p99   2221.0us  err 0 drop 0
+  shards=64 conns=256             154491 ops/s  p50  1651.0us  p99   1943.0us  err 0 drop 0
+  shards=128 conns=256            153914 ops/s  p50  1648.0us  p99   2181.0us  err 0 drop 0
+
+== shard sweep under pipelining (connections=64 depth=32 100% writes)
+  pipelined_shards=1 conns=64    1254492 ops/s  p50  1609.0us  p99   2363.0us  err 0 drop 0
+  pipelined_shards=2 conns=64    1628634 ops/s  p50  1240.0us  p99   1754.0us  err 0 drop 0
+  pipelined_shards=4 conns=64    1881783 ops/s  p50  1029.0us  p99   1975.0us  err 0 drop 0
+  pipelined_shards=8 conns=64    2416700 ops/s  p50   826.0us  p99   1289.0us  err 0 drop 0
+  pipelined_shards=16 conns=64   2756538 ops/s  p50   691.0us  p99   1439.0us  err 0 drop 0
+  pipelined_shards=32 conns=64   2918045 ops/s  p50   639.0us  p99   1414.0us  err 0 drop 0
+  pipelined_shards=64 conns=64   2933156 ops/s  p50   639.0us  p99   1376.0us  err 0 drop 0
+  pipelined_shards=128 conns=64   2940037 ops/s  p50   639.0us  p99   1333.0us  err 0 drop 0
+
+== write mix (connections=256 server threads=4)
+  set_percent=0 conns=256         150483 ops/s  p50  1656.0us  p99   3847.0us  err 0 drop 0
+  set_percent=10 conns=256        154444 ops/s  p50  1651.0us  p99   1945.0us  err 0 drop 0
+  set_percent=50 conns=256        151966 ops/s  p50  1666.0us  p99   2495.0us  err 0 drop 0
+  set_percent=100 conns=256       152427 ops/s  p50  1658.0us  p99   2770.0us  err 0 drop 0
+
+== pipeline depth sweep (connections=64 server threads=4)
+  depth=1 conns=64                153173 ops/s  p50   413.0us  p99    557.0us  err 0 drop 0
+  depth=4 conns=64                610411 ops/s  p50   411.0us  p99    612.0us  err 0 drop 0
+  depth=16 conns=64              2127336 ops/s  p50   450.0us  p99    914.0us  err 0 drop 0
+  depth=64 conns=64              3008024 ops/s  p50  1336.0us  p99   1805.0us  err 0 drop 0
+
+== replication cost (connections=256 server threads=4)
+  replicas=0_writes=10% conns=256    155136 ops/s  p50  1645.0us  p99   1967.0us  err 0 drop 0
+  replicas=0_writes=100% conns=256    147708 ops/s  p50  1647.0us  p99   4360.0us  err 0 drop 0
+  replicas=1_writes=10% conns=256    156023 ops/s  p50  1643.0us  p99   2411.0us  err 0 drop 0
+  replicas=1_writes=100% conns=256    150287 ops/s  p50  1680.0us  p99   3034.0us  err 0 drop 0
+
