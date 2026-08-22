@@ -1,4 +1,4 @@
-date:     2026-08-22T13:49:42Z
+date:     2026-08-22T13:56:07Z
 host:     Linux 6.8.0-117-generic aarch64
 compiler: c++ (Debian 12.2.0-14+deb12u1) 12.2.0
 backend:  epoll
@@ -33,6 +33,27 @@ server tests (poller=epoll)
   connections spread across loops                ok
   info reports backend                           ok
 server: all checks passed
+== build/bin/test_shard
+shard tests
+  basic semantics                                ok
+  shard count is a power of two                  ok
+  differential against std::unordered_map        ok
+    200000 sequential keys over 64 shards: min=2987 max=3268 expected=3125 chi2=65.9 (df=63)
+  key distribution across shards                 ok
+    near-identical keys: min=1185 max=1329 expected=1250
+  near-identical keys spread                     ok
+    avalanche over 198856 single-bit flips: mean=32.00/64 bits, per-bit flip rate 0.497..0.503
+  hash avalanche                                 ok
+    100000 keys over 32 shards: longest bucket chain=7
+  buckets uncorrelated with shards               ok
+  hash table grows and keeps everything          ok
+  collision chains                               ok
+  concurrent disjoint keys                       ok
+    160685 concurrent reads on contended keys, 0 corrupt
+  concurrent same keys never corrupt             ok
+  concurrent insert/erase/get                    ok
+  single shard under contention                  ok
+shard: all checks passed
 all tests passed
 
 exit status: 0

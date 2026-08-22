@@ -10,7 +10,7 @@
 
 #include "poller.h"
 #include "server.h"
-#include "store.h"
+#include "shard.h"
 
 namespace {
 
@@ -26,7 +26,10 @@ void Usage(const char* argv0) {
                "a free one)\n"
                "  --threads N   event loop threads (default: hardware "
                "concurrency)\n"
-               "  --backlog N   listen backlog (default 1024)\n",
+               "  --backlog N   listen backlog (default 1024)\n"
+               "  --shards N    storage stripes, rounded up to a power of "
+               "two\n"
+               "                (default: 4 per hardware thread)\n",
                argv0);
 }
 
@@ -73,6 +76,9 @@ int main(int argc, char** argv) {
     } else if (arg == "--backlog") {
       need_value(&v);
       opts.backlog = static_cast<int>(v);
+    } else if (arg == "--shards") {
+      need_value(&v);
+      opts.shards = static_cast<size_t>(v);
     } else if (arg == "--help" || arg == "-h") {
       Usage(argv[0]);
       return 0;
@@ -86,7 +92,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  memcask::Store store;
+  memcask::ShardedMap store(opts.shards);
   memcask::Server server(opts, &store);
 
   std::string err;
@@ -96,9 +102,11 @@ int main(int argc, char** argv) {
   }
 
   std::fprintf(stderr,
-               "[memcask] listening on 127.0.0.1:%u  poller=%s  threads=%d\n",
-               static_cast<unsigned>(server.port()), memcask::Poller::BackendName(),
-               opts.threads);
+               "[memcask] listening on 127.0.0.1:%u  poller=%s  threads=%d  "
+               "shards=%zu\n",
+               static_cast<unsigned>(server.port()),
+               memcask::Poller::BackendName(), opts.threads,
+               store.ShardCount());
   std::fflush(stderr);
 
   server.StartAcceptor();

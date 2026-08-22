@@ -314,7 +314,7 @@ void EventLoop::Run() {
 
 // ------------------------------------------------------------------- Server
 
-Server::Server(const ServerOptions& opts, Store* store) : opts_(opts) {
+Server::Server(const ServerOptions& opts, ShardedMap* store) : opts_(opts) {
   if (opts_.threads < 1) opts_.threads = 1;
   ctx_.store = store;
   ctx_.backend = Poller::BackendName();

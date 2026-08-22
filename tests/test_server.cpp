@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "server.h"
-#include "store.h"
+#include "shard.h"
 #include "test_util.h"
 
 using namespace memcask;
@@ -35,7 +35,7 @@ struct Fixture {
   uint16_t port() const { return server->port(); }
 
   ServerOptions opts;
-  Store store;
+  ShardedMap store{16};
   std::unique_ptr<Server> server;
   bool started = false;
 };

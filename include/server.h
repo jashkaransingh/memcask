@@ -22,7 +22,7 @@
 #include "commands.h"
 #include "net.h"
 #include "poller.h"
-#include "store.h"
+#include "shard.h"
 
 namespace memcask {
 
@@ -31,6 +31,8 @@ struct ServerOptions {
   int threads = 4;
   int backlog = 1024;
   bool tcp_nodelay = true;
+  // Storage stripes. Zero selects four per hardware thread.
+  size_t shards = 0;
   // Stop reading from a connection once its pending reply bytes cross this
   // mark, so a client that pipelines without reading cannot grow the server's
   // memory without bound.
@@ -117,7 +119,7 @@ class EventLoop {
 
 class Server {
  public:
-  Server(const ServerOptions& opts, Store* store);
+  Server(const ServerOptions& opts, ShardedMap* store);
   ~Server();
 
   // Binds, creates the loops and starts their threads. The acceptor is not

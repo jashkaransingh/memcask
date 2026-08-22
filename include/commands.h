@@ -11,7 +11,7 @@
 
 #include "buffer.h"
 #include "protocol.h"
-#include "store.h"
+#include "shard.h"
 
 namespace memcask {
 
@@ -22,7 +22,7 @@ enum class CommandOutcome {
 };
 
 struct ServerContext {
-  Store* store = nullptr;
+  ShardedMap* store = nullptr;
   const char* backend = "";   // poller backend name, reported by INFO
   int threads = 0;
 };

@@ -21,17 +21,14 @@ hit rate, and what you give up when replication goes asynchronous.
 | Fixed thread pool, one event loop per thread | Working |
 | RESP2 wire protocol: `GET` `SET` `DEL` `EXISTS` `PING` `DBSIZE` `INFO` `QUIT` | Working |
 | Per-connection read/write buffering and write backpressure | Working |
-| Lock-striped sharded map | Stub, see [`include/shard.h`](include/shard.h) |
+| Lock-striped sharded map with per-shard mutex | Working |
 | Per-shard LRU eviction | Stub, see [`include/lru_cache.h`](include/lru_cache.h) |
 | Async op-log replication | Stub, see [`include/replication.h`](include/replication.h) |
 | Benchmarks | Not started |
 
-The storage layer behind the event loop is still
-[`include/store.h`](include/store.h): one `std::mutex` over one
-`std::unordered_map`. That is deliberately the naive design the sharding work
-exists to replace, and it means every operation in the process currently
-serializes on a single lock. Nothing in this README claims a throughput number
-yet, because nothing has been measured yet.
+Stored entries are not yet bounded: without eviction the store grows until the
+process runs out of memory. That is the next piece of work. Nothing in this
+README claims a throughput number yet, because nothing has been measured yet.
 
 ---
 
@@ -56,6 +53,8 @@ Options:
 --port N      TCP port to listen on (default 7379, 0 lets the kernel pick)
 --threads N   event loop threads (default: hardware concurrency)
 --backlog N   listen backlog (default 1024)
+--shards N    storage stripes, rounded up to a power of two
+              (default: 4 per hardware thread)
 ```
 
 The server speaks a subset of RESP2, so `redis-cli` works against it, and so
@@ -132,13 +131,35 @@ at all. Connection teardown is deferred to the end of an event batch, since one
 batch can carry two events for the same descriptor and freeing mid-batch would
 leave a dangling pointer behind.
 
-### 2. Lock-striped sharding (not yet implemented)
+### 2. Lock-striped sharding
 
 One mutex over one hash map serializes every operation in the process, and
 adding threads makes it worse rather than better as the lock's cache line
-bounces between cores. The keyspace is instead split into N shards, each with
-its own map and mutex, selected by `hash(key) % N`. Details and open questions:
-[`include/shard.h`](include/shard.h).
+bounces between cores. The keyspace is instead split into N shards
+([`include/shard.h`](include/shard.h)), each with its own table and its own
+mutex. Two threads touching keys in different shards never contend, so
+contention is roughly a 1/N event for a well-distributed hash.
+
+* Shard count is a power of two fixed at startup, so selection is a shift
+  rather than a division. The default is four stripes per hardware thread.
+* Each `Shard` is `alignas(64)`. Without that the stripes share cache lines
+  and reintroduce exactly the coherence traffic sharding exists to remove.
+* The shard index comes from the **high** bits of the hash while the inner
+  table indexes on the **low** bits. Taking both from the same bits would
+  leave every key in a shard sharing a bucket prefix, concentrating them in a
+  fraction of that shard's buckets.
+* [`include/hash.h`](include/hash.h) is a wyhash-style hash whose mixing step
+  folds a 64x64 to 128-bit multiply. `std::hash` for strings is
+  implementation-defined and weak on some standard libraries, which matters
+  here because a hash that clumps turns an ordinary key pattern into a hot
+  shard and undoes the striping.
+* [`include/hash_table.h`](include/hash_table.h) is a chained table rather
+  than `std::unordered_map`, for two reasons: lookups take a `string_view` and
+  never allocate, where `unordered_map` before C++20 forces a `std::string`
+  temporary on the read path; and entries are stable heap nodes, which is what
+  will let the LRU list thread itself through them without a second lookup.
+* Values are copied out under the shard lock. Returning a pointer would be a
+  use-after-free the moment another thread overwrote or evicted the entry.
 
 ### 3. Per-shard LRU eviction (not yet implemented)
 
@@ -170,6 +191,19 @@ every malformed header the parser has to reject without allocating. It also
 asserts that *every* proper prefix of a valid request reports "incomplete" and
 consumes nothing, which is what a request split across TCP segments looks like.
 
+`tests/test_shard.cpp` covers the storage layer. Hash quality is measured, not
+assumed: 200,000 keys over 64 shards produce a chi-square of 65.9 against 63
+degrees of freedom, and single-bit input flips change a mean of 32.00 of 64
+output bits with every individual output bit flipping between 49.7% and 50.3%
+of the time. Correctness is checked by 200,000 random operations run
+differentially against `std::unordered_map`, by forcing 32 entries into one
+bucket to exercise chain unlinking at the head, middle and tail, and by growth
+through repeated rehashes. Concurrency is checked three ways: eight threads on
+disjoint keyspaces, eight threads hammering 64 shared keys with self-describing
+values so that any spliced write would be detectable, and eight threads mixing
+insert, erase and get on the same keys where a value must be either absent or
+exactly the one its key determines.
+
 `tests/test_server.cpp` drives a real server over real sockets: commands split
 one byte at a time, 500 pipelined commands in a single write, a 4 MB value
 round-tripped through the partial-write path, 16 MB of replies queued against a
@@ -185,6 +219,12 @@ Committed transcripts under [`results/`](results/):
 | Linux, epoll, ThreadSanitizer | [`results/tests-linux-epoll-san-thread.txt`](results/tests-linux-epoll-san-thread.txt) |
 | Linux, epoll, Address + UndefinedBehavior sanitizers | [`results/tests-linux-epoll-san-address+undefined.txt`](results/tests-linux-epoll-san-address+undefined.txt) |
 | macOS 25.6.0 arm64, Apple clang 17.0.0, kqueue | [`results/tests-darwin-kqueue.txt`](results/tests-darwin-kqueue.txt) |
+
+Sanitizer runs are Linux-only. Under Apple clang 17 on macOS 26.6 the
+ThreadSanitizer runtime crashes during initialization and the
+AddressSanitizer runtime deadlocks inside `AsanInitInternal` while
+`libSystem` is still starting up, both before `main()` is reached. The same
+sources run clean under both sanitizers on Linux.
 
 Sanitizer builds are selected with `make SAN=thread` or
 `make SAN=address,undefined`.
@@ -215,7 +255,7 @@ scripts/linux.sh 'make -j6 check'
 - [x] Event loop: edge-triggered epoll and kqueue backends, non-blocking
       sockets, per-connection buffering, backpressure, thread pool with
       round-robin handoff.
-- [ ] Lock-striped sharding: power-of-two shard count, cache-line-aligned
+- [x] Lock-striped sharding: power-of-two shard count, cache-line-aligned
       stripes, a hash with real avalanche.
 - [ ] Per-shard LRU eviction: byte-based budgets, intrusive list nodes, O(1)
       touch and evict.

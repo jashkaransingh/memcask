@@ -102,8 +102,10 @@ CommandOutcome ExecuteCommand(const Request& req, const ServerContext& ctx,
   if (EqualsIgnoreCase(cmd, "INFO")) {
     char body[512];
     int n = std::snprintf(body, sizeof(body),
-                          "poller:%s\r\nthreads:%d\r\nkeys:%zu\r\n",
-                          ctx.backend, ctx.threads, ctx.store->Size());
+                          "poller:%s\r\nthreads:%d\r\nshards:%zu\r\n"
+                          "keys:%zu\r\n",
+                          ctx.backend, ctx.threads, ctx.store->ShardCount(),
+                          ctx.store->Size());
     ReplyBulk(out, std::string_view(body, static_cast<size_t>(n)));
     return CommandOutcome::kContinue;
   }
