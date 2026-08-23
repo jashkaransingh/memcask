@@ -1,5 +1,7 @@
 # MemCask
 
+![CI](https://github.com/jashkaransingh/memcask/actions/workflows/ci.yml/badge.svg)
+
 A multithreaded in-memory key-value store in C++17: a non-blocking,
 edge-triggered event loop over a fixed thread pool, speaking a RESP2 subset,
 on top of a lock-striped sharded map with per-shard LRU eviction and

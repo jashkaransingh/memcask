@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    name: build / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: make -j
+
+      # `make check` builds every tests/test_*.cpp against the shared core
+      # objects and runs them in sequence, stopping at the first failure.
+      # On Linux this exercises the epoll poller; the macOS kqueue path is
+      # covered by the same suite run locally.
+      - name: Test
+        run: make -j check
